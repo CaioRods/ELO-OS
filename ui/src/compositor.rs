@@ -168,7 +168,7 @@ impl Compositor {
         for i in 0..MAX_PANELS {
             let p = panels.get(i).copied().unwrap_or_default();
             let r = p.rect;
-            for v in [r.x0, r.y0, r.x1, r.y1, p.radius, p.overlay as u8 as f64, p.strength, 0.0] {
+            for v in [r.x0, r.y0, r.x1, r.y1, p.radius, p.overlay as u8 as f64, p.strength, p.solo as u8 as f64] {
                 b.extend((v as f32).to_le_bytes());
             }
         }

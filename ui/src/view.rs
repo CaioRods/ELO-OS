@@ -59,6 +59,8 @@ pub struct GlassPanel {
     /// Overlay glass lenses the finished scene (wallpaper + panels + UI) instead of the wallpaper.
     pub overlay: bool,
     pub strength: f64,
+    /// Drawn on its own instead of merging with neighbours (glass nested inside glass).
+    pub solo: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -425,7 +427,7 @@ impl Node {
                 let kr = Rect::new(kx - kw / 2.0 - lean, ty - kh / 2.0, kx + kw / 2.0 - lean, ty + kh / 2.0);
                 knob(cx, kr, (1.0 - lift * 1.6).clamp(0.0, 1.0) as f32);
                 if lift > 0.01 {
-                    cx.glass.push(GlassPanel { rect: kr, radius: kh / 2.0, overlay: true, strength: lift.min(1.0) });
+                    cx.glass.push(GlassPanel { rect: kr, radius: kh / 2.0, overlay: true, strength: lift.min(1.0), solo: false });
                 }
                 if *enabled {
                     let r = Rect::new(x, ty - 20.0, x + w, ty + 18.0);
@@ -473,7 +475,7 @@ impl Node {
                     }
                     Style::Glass => {
                         let gr = tf.transform_rect_bbox(r);
-                        cx.glass.push(GlassPanel { rect: gr, radius: gr.height() / 2.0, overlay: false, strength: 1.0 });
+                        cx.glass.push(GlassPanel { rect: gr, radius: gr.height() / 2.0, overlay: false, strength: 1.0, solo: true });
                         ink(0.88)
                     }
                     Style::Plain(c) => c,
@@ -510,7 +512,7 @@ impl Node {
                 let tr = Rect::new(cxp - tw / 2.0, y + 18.0 - th / 2.0, cxp + tw / 2.0, y + 18.0 + th / 2.0);
                 knob(cx, tr, (1.0 - fluid * 1.5).clamp(0.0, 1.0) as f32);
                 if fluid > 0.02 {
-                    cx.glass.push(GlassPanel { rect: tr, radius: th / 2.0, overlay: true, strength: fluid });
+                    cx.glass.push(GlassPanel { rect: tr, radius: th / 2.0, overlay: true, strength: fluid, solo: false });
                 }
                 for (i, o) in options.iter().enumerate() {
                     let sx = x + 2.0 + seg * i as f64;
@@ -647,7 +649,7 @@ impl Node {
             Node::Glass { id, pad, radius, child, .. } => {
                 let h = self.height(w);
                 let r = Rect::new(x, y, x + w, y + h);
-                cx.glass.push(GlassPanel { rect: r, radius: *radius, overlay: false, strength: 1.0 });
+                cx.glass.push(GlassPanel { rect: r, radius: *radius, overlay: false, strength: 1.0, solo: false });
                 cx.hits.push((r, Hit::Panel(id)));
                 child.draw(cx, x + pad, y + pad, w - 2.0 * pad);
             }
