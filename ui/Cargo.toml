@@ -1,0 +1,21 @@
+[package]
+name = "elo-ui"
+version = "0.1.0"
+edition = "2024"
+description = "ELO UI — declarative GPU interface (prototype)"
+
+[[bin]]
+name = "elo-ui"
+path = "src/main.rs"
+
+[dependencies]
+pollster = "1.0.1"
+skrifa = "0.44"
+vello = "0.11"
+winit = "0.30"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
