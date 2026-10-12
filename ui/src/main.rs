@@ -28,7 +28,8 @@ use winit::window::{Window, WindowId};
 
 use compositor::{Compositor, SUPERSAMPLE};
 use text::{Fonts, Weight};
-use view::{Anim, BLUE, Busy, Ctx, GlassPanel, Hit, IconKind, Node, RED, Style, ink, rgb};
+use vello::peniko::{Fill, Mix};
+use view::{Anim, BLUE, Busy, Ctx, GlassPanel, Hit, IconKind, Node, RED, Style, bubble_pop, bubble_rim, ink, rgb, window_controls};
 
 const LEDS: [(&str, Color); 6] = [
     ("blue", rgb(10, 132, 255)),
@@ -54,12 +55,12 @@ struct Bedroom {
 
 impl Bedroom {
     /// The view body — mirrors the Elo source in examples/bedroom_ui.elo.
-    fn body(&self) -> Node {
+    fn body(&self, width: f64) -> Node {
         Node::Glass {
             id: "card",
             pad: 26.0,
             radius: 34.0,
-            width: Some(CARD_W),
+            width: Some(width),
             child: Box::new(Node::Col(18.0, vec![
                 Node::Col(2.0, vec![
                     Node::Text("Bedroom".into(), 30.0, Weight::Bold, ink(0.95)),
@@ -122,14 +123,14 @@ impl Kit {
         }
     }
 
-    fn body(&self, time: f64) -> Node {
+    fn body(&self, time: f64, width: f64) -> Node {
         let btn = |id, label: &str, style| Node::Button { id, label: label.into(), style, busy: Busy::Idle };
         let progress = (time * 0.25).fract();
         Node::Glass {
             id: "kit",
             pad: 28.0,
             radius: 34.0,
-            width: Some(KIT_W),
+            width: Some(width),
             child: Box::new(Node::Col(18.0, vec![
                 Node::Col(2.0, vec![
                     Node::Text("UI Kit".into(), 30.0, Weight::Bold, ink(0.95)),
@@ -197,6 +198,150 @@ fn dock() -> Node {
     }
 }
 
+// ── Windows: open / minimize (soap bubble) / close / maximize ───────────────────────
+
+#[derive(Clone, Copy, PartialEq)]
+enum Phase {
+    Open,
+    /// Started at, and whether it is a minimize (bubble pop) or a close (quick shrink).
+    Closing(Instant, bool),
+    Hidden,
+    Opening(Instant),
+}
+
+#[derive(Clone, Copy)]
+struct Win {
+    phase: Phase,
+    maximized: bool,
+}
+
+impl Default for Win {
+    fn default() -> Self {
+        Win { phase: Phase::Open, maximized: false }
+    }
+}
+
+/// How a window looks at one instant of its open/close animation.
+struct Morph {
+    /// 0 = a round bubble, 1 = the full panel.
+    k: f64,
+    /// Bubble size, as a fraction of BUBBLE.
+    bubble: f64,
+    /// Opacity of the window content.
+    alpha: f64,
+    /// Opacity of the soap-film rim.
+    rim: f64,
+    /// Progress of the pop burst, once the bubble bursts.
+    pop: Option<f64>,
+}
+
+const BUBBLE: f64 = 70.0;
+const OPEN_DUR: f64 = 0.85;
+const MIN_DUR: f64 = 1.0;
+const CLOSE_DUR: f64 = 0.3;
+const POP_AT: f64 = 0.55;
+
+fn smooth(t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Overshoots a little before settling — the "inflating" feel.
+fn back_out(t: f64) -> f64 {
+    let (c1, t) = (1.70158, t.clamp(0.0, 1.0) - 1.0);
+    1.0 + (c1 + 1.0) * t * t * t + c1 * t * t
+}
+
+impl Win {
+    fn morph(&self, now: Instant) -> Option<Morph> {
+        Some(match self.phase {
+            Phase::Open => Morph { k: 1.0, bubble: 1.0, alpha: 1.0, rim: 0.0, pop: None },
+            Phase::Hidden => return None,
+            Phase::Opening(t0) => {
+                let t = (now - t0).as_secs_f64() / OPEN_DUR;
+                if t < 0.35 {
+                    // A bubble blows up out of nothing...
+                    Morph { k: 0.0, bubble: back_out(t / 0.35), alpha: 0.0, rim: 1.0, pop: None }
+                } else {
+                    // ...then stretches into the window and the content fades in.
+                    let s = (t - 0.35) / 0.65;
+                    Morph { k: back_out(s), bubble: 1.0, alpha: smooth((s - 0.3) / 0.7), rim: 1.0 - smooth(s * 2.0), pop: None }
+                }
+            }
+            Phase::Closing(t0, true) => {
+                let t = (now - t0).as_secs_f64() / MIN_DUR;
+                if t < 0.4 {
+                    // The window gathers itself into a soap bubble...
+                    let s = t / 0.4;
+                    Morph { k: 1.0 - smooth(s), bubble: 1.0, alpha: 1.0 - smooth(s * 2.5), rim: smooth(s), pop: None }
+                } else if t < POP_AT {
+                    // ...wobbles for a moment...
+                    let wob = 1.0 + 0.05 * ((t - 0.4) * 70.0).sin();
+                    Morph { k: 0.0, bubble: wob, alpha: 0.0, rim: 1.0, pop: None }
+                } else {
+                    // ...and pops.
+                    Morph { k: 0.0, bubble: 0.0, alpha: 0.0, rim: 0.0, pop: Some((t - POP_AT) / (1.0 - POP_AT)) }
+                }
+            }
+            Phase::Closing(t0, false) => {
+                let t = (now - t0).as_secs_f64() / CLOSE_DUR;
+                Morph { k: 1.0 - smooth(t), bubble: 1.0 - smooth(t), alpha: 1.0 - smooth(t * 1.5), rim: 0.0, pop: None }
+            }
+        })
+    }
+
+    fn advance(&mut self, now: Instant) {
+        self.phase = match self.phase {
+            Phase::Opening(t0) if (now - t0).as_secs_f64() > OPEN_DUR => Phase::Open,
+            Phase::Closing(t0, true) if (now - t0).as_secs_f64() > MIN_DUR => Phase::Hidden,
+            Phase::Closing(t0, false) if (now - t0).as_secs_f64() > CLOSE_DUR => Phase::Hidden,
+            p => p,
+        };
+    }
+}
+
+fn lerp(a: f64, b: f64, t: f64) -> f64 {
+    a + (b - a) * t
+}
+
+/// Draws a window at any point of its morph between bubble and panel.
+fn draw_window(cx: &mut Ctx, node: &Node, rect: Rect, m: &Morph, id: &'static str) {
+    let (g0, h0) = (cx.glass.len(), cx.hits.len());
+    cx.scene.push_layer(Fill::NonZero, Mix::Normal, m.alpha.clamp(0.0, 1.0) as f32, Affine::IDENTITY, &rect.inflate(300.0, 300.0));
+    node.draw(cx, rect.x0, rect.y0, rect.width());
+    cx.scene.pop_layer();
+
+    let full = m.k > 0.995 && m.alpha > 0.99;
+    if !full {
+        // Mid-animation: only the window's own glass remains, and it is not interactive.
+        cx.glass.truncate(g0 + 1);
+        cx.hits.truncate(h0);
+    }
+    let c = rect.center();
+    let br = BUBBLE * m.bubble;
+    let k = m.k.max(0.0);
+    let g = &mut cx.glass[g0];
+    g.rect = Rect::new(
+        lerp(c.x - br, rect.x0, k),
+        lerp(c.y - br, rect.y0, k),
+        lerp(c.x + br, rect.x1, k),
+        lerp(c.y + br, rect.y1, k),
+    );
+    g.radius = lerp(br, g.radius, k.min(1.0));
+    if br < 1.0 && k < 0.01 {
+        g.strength = 0.0;
+    }
+    if full {
+        window_controls(cx, id, rect);
+    } else {
+        cx.anim.busy = true;
+    }
+    bubble_rim(cx, c, br, (m.rim * (1.0 - k)) as f32);
+    if let Some(t) = m.pop {
+        bubble_pop(cx, c, BUBBLE, t);
+    }
+}
+
 struct Gpu {
     window: Arc<Window>,
     surface: RenderSurface<'static>,
@@ -219,6 +364,7 @@ struct App {
     pressed: Option<&'static str>,
     dragging: Option<Hit>,
     offsets: HashMap<&'static str, Vec2>,
+    wins: HashMap<&'static str, Win>,
     grab: Vec2,
     start: Instant,
     last_frame: Instant,
@@ -285,6 +431,21 @@ impl App {
                 self.dragging = Some(h);
             }
             Hit::Panel(_) => {}
+            Hit::Win(id, action) => {
+                let win = self.wins.get_mut(id).unwrap();
+                match action {
+                    0 => win.phase = Phase::Closing(Instant::now(), true),
+                    1 => win.maximized = !win.maximized,
+                    _ => win.phase = Phase::Closing(Instant::now(), false),
+                }
+            }
+        }
+    }
+
+    fn reopen(&mut self, id: &'static str) {
+        let win = self.wins.get_mut(id).unwrap();
+        if win.phase == Phase::Hidden {
+            win.phase = Phase::Opening(Instant::now());
         }
     }
 
@@ -302,6 +463,8 @@ impl App {
                         self.kit.sync = Busy::Loading;
                         self.kit.sync_at = Instant::now();
                     }
+                    "home" => self.reopen("card"),
+                    "pixel" | "files" | "photos" | "studio" => self.reopen("kit"),
                     other => self.state.command(format!("→ tapped {other}")),
                 }
             }
@@ -347,9 +510,10 @@ impl App {
 
         // Controls.
         let mut layer = Scene::new();
-        let card = self.state.body();
-        let kit = self.kit.body(time);
         let dock = dock();
+        for win in self.wins.values_mut() {
+            win.advance(now);
+        }
         let active = match self.dragging {
             Some(Hit::Slider(id, ..)) => Some(id),
             // Debug: --hold-knob keeps the knob lifted (for screenshots).
@@ -369,13 +533,24 @@ impl App {
         };
         let dw = dock.width().unwrap();
         let dh = dock.height(dw);
-        let (ch, kh) = (card.height(CARD_W), kit.height(KIT_W));
         let x0 = (w - (CARD_W + GAP + KIT_W)) / 2.0;
         let area = h - dh - 30.0;
-        let off = |id| self.offsets.get(id).copied().unwrap_or_default();
-        let (co, ko) = (off("card"), off("kit"));
-        card.draw(&mut cx, x0 + co.x, ((area - ch) / 2.0).max(20.0) + co.y, CARD_W);
-        kit.draw(&mut cx, x0 + CARD_W + GAP + ko.x, ((area - kh) / 2.0).max(20.0) + ko.y, KIT_W);
+        // Maximized windows are drawn last, on top.
+        let mut order = ["card", "kit"];
+        order.sort_by_key(|id| self.wins[id].maximized);
+        for id in order {
+            let win = self.wins[id];
+            let Some(morph) = win.morph(now) else { continue };
+            let (base_w, base_x) = if id == "card" { (CARD_W, x0) } else { (KIT_W, x0 + CARD_W + GAP) };
+            let (m, _) = cx.anim.spring_with(&format!("max:{id}"), win.maximized as u8 as f64, 170.0, 0.72);
+            let ww = base_w + (w - 80.0 - base_w) * m;
+            let node = if id == "card" { self.state.body(ww) } else { self.kit.body(time, ww) };
+            let nh = node.height(ww);
+            let o = self.offsets.get(id).copied().unwrap_or_default();
+            let (nx, ny) = (base_x + o.x, ((area - nh) / 2.0).max(20.0) + o.y);
+            let (px, py) = (nx + (40.0 - nx) * m, ny + (30.0 - ny) * m);
+            draw_window(&mut cx, &node, Rect::new(px, py, px + ww, py + nh), &morph, id);
+        }
         dock.draw(&mut cx, (w - dw) / 2.0, h - dh - 16.0, dw);
         self.hits = cx.hits;
         // Base panels first, overlay glass (lifted knobs) last.
@@ -536,6 +711,7 @@ fn main() {
         pressed: None,
         dragging: None,
         offsets: HashMap::new(),
+        wins: HashMap::from([("card", Win::default()), ("kit", Win::default())]),
         grab: Vec2::ZERO,
         start: now,
         last_frame: now,

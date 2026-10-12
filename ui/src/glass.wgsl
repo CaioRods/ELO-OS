@@ -1,18 +1,19 @@
 // ELO UI — Liquid Glass compositor.
-// Inputs: wallpaper (2x), wallpaper at 1/2 res (blur source), UI layer (2x).
+// Inputs: wallpaper (3x), wallpaper at 1/2 res (blur source), UI layer (3x).
 //
 // Glass shapes are not drawn one by one: all panels of a group form a single distance
 // field joined with a smooth union, so when two pieces of glass get close they stretch
 // toward each other and fuse like drops of water — bevel, lens and highlights included.
 //
 // Groups:
-//   base     (cards, dock)          glass over the wallpaper, below the UI layer, merged
+//   base     (cards, dock)                 glass over the wallpaper, below the UI layer, merged
 //   solo     (glass buttons inside a card) drawn individually so they keep their own rim
-//   overlay  (lifted knobs, moving thumbs)  clear droplets over everything, merged
+//   overlay  (knobs, window controls)      clear droplets over everything, merged, can be tinted
 
 struct Panel {
     rect: vec4<f32>,   // x0, y0, x1, y1 in physical pixels
-    params: vec4<f32>, // radius, overlay (0|1), strength 0..1, solo (0|1)
+    params: vec4<f32>, // radius, group (0 base | 1 solo | 2 overlay), strength 0..1, shape (0 rrect | 1 triangle)
+    tint: vec4<f32>,   // rgb, amount
 }
 
 struct Uniforms {
@@ -21,7 +22,7 @@ struct Uniforms {
     count: u32,
     mouse: vec2<f32>,
     _pad: vec2<f32>,
-    panels: array<Panel, 8>,
+    panels: array<Panel, 16>,
 }
 
 @group(0) @binding(0) var bg_tex: texture_2d<f32>;
@@ -40,10 +41,25 @@ fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
     return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
 }
 
-fn sd_rrect(p: vec2<f32>, g: Panel) -> f32 {
+// Equilateral triangle (iq). With y pointing down on screen, the apex points down.
+fn sd_tri(p: vec2<f32>, r: f32) -> f32 {
+    let k = sqrt(3.0);
+    var q = vec2<f32>(abs(p.x) - r, p.y + r / k);
+    if (q.x + k * q.y > 0.0) {
+        q = vec2<f32>(q.x - k * q.y, -k * q.x - q.y) / 2.0;
+    }
+    q.x -= clamp(q.x, -2.0 * r, 0.0);
+    return -length(q) * sign(q.y);
+}
+
+fn sd_panel(p: vec2<f32>, g: Panel) -> f32 {
     let c = (g.rect.xy + g.rect.zw) * 0.5;
     let half = (g.rect.zw - g.rect.xy) * 0.5;
     let r = g.params.x;
+    if (g.params.w > 0.5) {
+        let round = r;
+        return sd_tri(p - c - vec2<f32>(0.0, half.y * 0.12), half.x - round) - round;
+    }
     let q = abs(p - c) - half + vec2<f32>(r);
     return length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - r;
 }
@@ -55,21 +71,24 @@ fn smin(a: f32, b: f32, k: f32) -> f32 {
 }
 
 fn group_of(g: Panel) -> u32 {
-    if (g.params.y > 0.5) { return GROUP_OVERLAY; }
-    if (g.params.w > 0.5) { return GROUP_SOLO; }
-    return GROUP_BASE;
+    return u32(g.params.y + 0.5);
+}
+
+/// Merge distance: big panels fuse from far away, small droplets only when close.
+fn merge_k(g: Panel) -> f32 {
+    let half = (g.rect.zw - g.rect.xy) * 0.5;
+    return clamp(min(half.x, half.y) * 0.9, 6.0 * u.scale, 56.0 * u.scale);
 }
 
 /// Merged distance field of a group. Overlay droplets shrink as they fade out.
 fn field(p: vec2<f32>, group: u32) -> f32 {
-    let k = 56.0 * u.scale;
     var d = 1e6;
     for (var i = 0u; i < u.count; i++) {
         let g = u.panels[i];
         if (group_of(g) != group || g.params.z < 0.01) { continue; }
-        var di = sd_rrect(p, g);
-        if (group == GROUP_OVERLAY) { di += (1.0 - g.params.z) * 12.0 * u.scale; }
-        d = smin(d, di, k);
+        var di = sd_panel(p, g);
+        if (group == GROUP_OVERLAY) { di += (1.0 - g.params.z) * 10.0 * u.scale; }
+        d = smin(d, di, merge_k(g));
     }
     return d;
 }
@@ -81,6 +100,29 @@ fn field_normal(p: vec2<f32>, group: u32) -> vec2<f32> {
         field(p + vec2<f32>(0.0, e), group) - field(p - vec2<f32>(0.0, e), group)
     );
     return normalize(n + vec2<f32>(1e-6));
+}
+
+/// Tint of the overlay at p: each droplet colors the glass around it, blending where they merge.
+fn overlay_tint(p: vec2<f32>) -> vec4<f32> {
+    var acc = vec4<f32>(0.0);
+    var wsum = 0.0;
+    for (var i = 0u; i < u.count; i++) {
+        let g = u.panels[i];
+        if (group_of(g) != GROUP_OVERLAY || g.params.z < 0.01) { continue; }
+        let w = exp(-max(sd_panel(p, g), 0.0) / (6.0 * u.scale)) + 1e-4;
+        acc += g.tint * w;
+        wsum += w;
+    }
+    return acc / max(wsum, 1e-4);
+}
+
+// 3x3 box filter of a supersampled layer: four bilinear taps cover the block.
+fn ss(tex: texture_2d<f32>, uv: vec2<f32>) -> vec4<f32> {
+    let o = 0.33 / u.size;
+    return (textureSampleLevel(tex, samp, uv + vec2<f32>(-o.x, -o.y), 0.0)
+          + textureSampleLevel(tex, samp, uv + vec2<f32>(o.x, -o.y), 0.0)
+          + textureSampleLevel(tex, samp, uv + vec2<f32>(-o.x, o.y), 0.0)
+          + textureSampleLevel(tex, samp, uv + vec2<f32>(o.x, o.y), 0.0)) * 0.25;
 }
 
 fn sharp(uv: vec2<f32>) -> vec3<f32> {
@@ -122,6 +164,11 @@ fn specular(d: f32, n: vec2<f32>, sc: f32) -> f32 {
     return line * (0.18 + 0.82 * lit + 0.6 * back) + inner * (0.22 * lit + 0.10 * back);
 }
 
+/// Anti-aliased coverage of an edge at signed distance d (in output pixels).
+fn cover(d: f32) -> f32 {
+    return 1.0 - smoothstep(-0.7, 0.7, d);
+}
+
 /// Glass over the wallpaper at p, given the shape's distance and normal there.
 fn wall_glass(p: vec2<f32>, d: f32, n: vec2<f32>) -> vec3<f32> {
     let sc = u.scale;
@@ -150,46 +197,49 @@ fn wall_glass(p: vec2<f32>, d: f32, n: vec2<f32>) -> vec3<f32> {
 }
 
 /// Wallpaper + base glass (merged) + solo glass at p.
-fn base_scene(p: vec2<f32>) -> vec3<f32> {
+fn base_scene(p: vec2<f32>, wall: vec3<f32>) -> vec3<f32> {
     let sc = u.scale;
-    var col = sharp(p / u.size);
+    var col = wall;
 
     let d = field(p, GROUP_BASE);
-    if (d > 0.0) {
+    if (d > 0.7) {
         // Soft ambient + contact shadow of the merged shape.
         let sd = field(p - vec2<f32>(0.0, 10.0 * sc), GROUP_BASE);
         col *= 1.0 - exp(-max(sd, 0.0) / (34.0 * sc)) * 0.12 - exp(-d / (2.5 * sc)) * 0.08;
     } else {
-        col = mix(col, wall_glass(p, d, field_normal(p, GROUP_BASE)), clamp(0.5 - d, 0.0, 1.0));
+        col = mix(col, wall_glass(p, d, field_normal(p, GROUP_BASE)), cover(d));
     }
 
     for (var i = 0u; i < u.count; i++) {
         let g = u.panels[i];
         if (group_of(g) != GROUP_SOLO) { continue; }
-        let ds = sd_rrect(p, g);
-        if (ds > 0.0) { continue; }
+        let ds = sd_panel(p, g);
+        if (ds > 0.7) { continue; }
         let e = 1.0;
         let n = normalize(vec2<f32>(
-            sd_rrect(p + vec2<f32>(e, 0.0), g) - sd_rrect(p - vec2<f32>(e, 0.0), g),
-            sd_rrect(p + vec2<f32>(0.0, e), g) - sd_rrect(p - vec2<f32>(0.0, e), g)
+            sd_panel(p + vec2<f32>(e, 0.0), g) - sd_panel(p - vec2<f32>(e, 0.0), g),
+            sd_panel(p + vec2<f32>(0.0, e), g) - sd_panel(p - vec2<f32>(0.0, e), g)
         ) + vec2<f32>(1e-6));
-        col = mix(col, wall_glass(p, ds, n), clamp(0.5 - ds, 0.0, 1.0));
+        col = mix(col, wall_glass(p, ds, n), cover(ds));
     }
     return col;
 }
 
 fn scene(p: vec2<f32>) -> vec3<f32> {
     let ui = textureSampleLevel(ui_tex, samp, p / u.size, 0.0);
-    return mix(base_scene(p), ui.rgb, ui.a);
+    return mix(base_scene(p, sharp(p / u.size)), ui.rgb, ui.a);
 }
 
 @fragment
 fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let p = pos.xy;
+    let uv = p / u.size;
     let sc = u.scale;
-    var col = scene(p);
+    // Final pixels use the box-filtered layers for the smoothest edges.
+    let ui = ss(ui_tex, uv);
+    var col = mix(base_scene(p, ss(bg_tex, uv).rgb), ui.rgb, ui.a);
 
-    // Overlay droplets: clear glass that lenses the finished scene; they merge too.
+    // Overlay droplets: clear (or tinted) glass that lenses the finished scene; they merge too.
     var strength = 0.0;
     for (var i = 0u; i < u.count; i++) {
         let g = u.panels[i];
@@ -197,8 +247,8 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     }
     if (strength > 0.01) {
         let d = field(p, GROUP_OVERLAY);
-        if (d > 0.0) {
-            col *= 1.0 - exp(-max(field(p - vec2<f32>(0.0, 6.0 * sc), GROUP_OVERLAY), 0.0) / (8.0 * sc)) * 0.18 * strength;
+        if (d > 0.7) {
+            col *= 1.0 - exp(-max(field(p - vec2<f32>(0.0, 3.0 * sc), GROUP_OVERLAY), 0.0) / (5.0 * sc)) * 0.16;
         } else {
             let n = field_normal(p, GROUP_OVERLAY);
             let l = lens(d, 16.0 * sc);
@@ -207,8 +257,11 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             let ca = l.y * 2.5 * sc * n;
             var glass = vec3<f32>(scene(src + ca).r, scene(src).g, scene(src - ca).b);
             glass = vivid(glass, 1.15) * 1.04;
+            let tint = overlay_tint(p);
+            // Colored glass: tint the body, keep a lighter, see-through rim.
+            glass = mix(glass, tint.rgb * (0.85 + 0.25 * (1.0 - l.y)), tint.a * (0.82 - 0.35 * l.y));
             glass = mix(glass, vec3<f32>(1.0), clamp(specular(d, n, sc) * 1.2, 0.0, 1.0));
-            col = mix(col, glass, clamp(0.5 - d, 0.0, 1.0) * strength);
+            col = mix(col, glass, cover(d));
         }
     }
     return vec4<f32>(col, 1.0);

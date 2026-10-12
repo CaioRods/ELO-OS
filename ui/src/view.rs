@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::f64::consts::{PI, TAU};
 
 use vello::Scene;
-use vello::kurbo::{Affine, Arc, BezPath, Cap, Circle, Ellipse, Join, Point, Rect, RoundedRect, Shape, Stroke};
+use vello::kurbo::{Affine, Arc, BezPath, Cap, Circle, Ellipse, Join, Point, Rect, RoundedRect, Shape, Stroke, Vec2};
 use vello::peniko::{Color, Fill, Gradient, Mix};
 
 use crate::text::{Fonts, Weight};
@@ -61,6 +61,10 @@ pub struct GlassPanel {
     pub strength: f64,
     /// Drawn on its own instead of merging with neighbours (glass nested inside glass).
     pub solo: bool,
+    /// Triangle instead of a rounded rectangle (radius = corner rounding).
+    pub triangle: bool,
+    /// Glass color: linear rgb + amount (overlay glass only).
+    pub tint: [f64; 4],
 }
 
 #[derive(Clone, Copy)]
@@ -121,6 +125,8 @@ pub enum Hit {
     Tap(&'static str, usize),
     /// Empty area of a glass panel — dragging moves the panel.
     Panel(&'static str),
+    /// Window control: (window id, 0 minimize | 1 maximize | 2 close).
+    Win(&'static str, usize),
 }
 
 /// Spring animations keyed by name — every visual change eases instead of jumping.
@@ -132,6 +138,11 @@ pub struct Anim {
 }
 
 impl Anim {
+    /// Current value of an animation without advancing it.
+    pub fn peek(&self, key: &str) -> f64 {
+        self.vals.get(key).map_or(0.0, |v| v.0)
+    }
+
     /// Snappy, nearly critically damped spring.
     pub fn spring(&mut self, key: &str, target: f64) -> f64 {
         self.spring_with(key, target, 300.0, 0.82).0
@@ -427,7 +438,7 @@ impl Node {
                 let kr = Rect::new(kx - kw / 2.0 - lean, ty - kh / 2.0, kx + kw / 2.0 - lean, ty + kh / 2.0);
                 knob(cx, kr, (1.0 - lift * 1.6).clamp(0.0, 1.0) as f32);
                 if lift > 0.01 {
-                    cx.glass.push(GlassPanel { rect: kr, radius: kh / 2.0, overlay: true, strength: lift.min(1.0), solo: false });
+                    cx.glass.push(GlassPanel { rect: kr, radius: kh / 2.0, overlay: true, strength: lift.min(1.0), solo: false, ..Default::default() });
                 }
                 if *enabled {
                     let r = Rect::new(x, ty - 20.0, x + w, ty + 18.0);
@@ -475,7 +486,7 @@ impl Node {
                     }
                     Style::Glass => {
                         let gr = tf.transform_rect_bbox(r);
-                        cx.glass.push(GlassPanel { rect: gr, radius: gr.height() / 2.0, overlay: false, strength: 1.0, solo: true });
+                        cx.glass.push(GlassPanel { rect: gr, radius: gr.height() / 2.0, overlay: false, strength: 1.0, solo: true, ..Default::default() });
                         ink(0.88)
                     }
                     Style::Plain(c) => c,
@@ -512,7 +523,7 @@ impl Node {
                 let tr = Rect::new(cxp - tw / 2.0, y + 18.0 - th / 2.0, cxp + tw / 2.0, y + 18.0 + th / 2.0);
                 knob(cx, tr, (1.0 - fluid * 1.5).clamp(0.0, 1.0) as f32);
                 if fluid > 0.02 {
-                    cx.glass.push(GlassPanel { rect: tr, radius: th / 2.0, overlay: true, strength: fluid, solo: false });
+                    cx.glass.push(GlassPanel { rect: tr, radius: th / 2.0, overlay: true, strength: fluid, solo: false, ..Default::default() });
                 }
                 for (i, o) in options.iter().enumerate() {
                     let sx = x + 2.0 + seg * i as f64;
@@ -649,10 +660,119 @@ impl Node {
             Node::Glass { id, pad, radius, child, .. } => {
                 let h = self.height(w);
                 let r = Rect::new(x, y, x + w, y + h);
-                cx.glass.push(GlassPanel { rect: r, radius: *radius, overlay: false, strength: 1.0, solo: false });
+                cx.glass.push(GlassPanel { rect: r, radius: *radius, overlay: false, strength: 1.0, solo: false, ..Default::default() });
                 cx.hits.push((r, Hit::Panel(id)));
                 child.draw(cx, x + pad, y + pad, w - 2.0 * pad);
             }
         }
     }
+}
+
+pub const CTRL_RED: Color = rgb(255, 84, 76);
+pub const CTRL_YELLOW: Color = rgb(255, 196, 46);
+pub const CTRL_GREEN: Color = rgb(44, 204, 112);
+
+fn tint_of(c: Color, amount: f64) -> [f64; 4] {
+    let k = c.components;
+    [k[0] as f64, k[1] as f64, k[2] as f64, amount]
+}
+
+/// Window controls: a single red glass drop in the top-right corner. On hover, a green
+/// square and then a yellow triangle flow out of it like water, gaining color as they
+/// settle. Left to right: minimize (triangle), maximize/restore (square), close (circle).
+pub fn window_controls(cx: &mut Ctx, win: &'static str, panel: Rect) {
+    const D: f64 = 22.0;
+    const GAP: f64 = 34.0;
+    let red = Point::new(panel.x1 - 30.0, panel.y0 + 30.0);
+    let open_g = cx.anim.peek(&format!("wc:{win}:g"));
+    let reach = if open_g > 0.3 { 2.0 * GAP + D } else { D * 0.5 + 6.0 };
+    let zone = Rect::new(red.x - reach, red.y - D, red.x + D, red.y + D);
+    let open = zone.contains(cx.mouse) as u8 as f64;
+    // Green leaves first with a quick, bouncy spring; yellow follows, softer and later.
+    let (eg, _) = cx.anim.spring_with(&format!("wc:{win}:g"), open, 190.0, 0.5);
+    let (ey, _) = cx.anim.spring_with(&format!("wc:{win}:y"), open, 120.0, 0.45);
+    let (hover_red, _) = cx.anim.spring_with(&format!("wc:{win}:r"), Circle::new(red, D * 0.7).contains(cx.mouse) as u8 as f64, 260.0, 0.5);
+
+    let drop = |cx: &mut Ctx, at: Point, size: f64, e: f64, color: Color, triangle: bool, radius: f64| {
+        let r = Rect::new(at.x - size / 2.0, at.y - size / 2.0, at.x + size / 2.0, at.y + size / 2.0);
+        let color_in = ease((e - 0.55) / 0.45);
+        cx.glass.push(GlassPanel {
+            rect: r,
+            radius,
+            overlay: true,
+            strength: (e * 3.0).clamp(0.0, 1.0),
+            solo: false,
+            triangle,
+            tint: tint_of(color, 0.15 + 0.85 * color_in),
+        });
+        r
+    };
+
+    let sg = D * (0.5 + 0.5 * eg.clamp(0.0, 1.2));
+    let sy = D * (0.5 + 0.55 * ey.clamp(0.0, 1.2));
+    let gpos = Point::new(red.x - GAP * eg, red.y);
+    let ypos = Point::new(red.x - 2.0 * GAP * ey, red.y);
+    if ey > 0.01 {
+        let r = drop(cx, ypos, sy, ey, CTRL_YELLOW, true, 3.5);
+        if ey > 0.6 {
+            cx.hits.push((r.inflate(6.0, 6.0), Hit::Win(win, 0)));
+        }
+    }
+    if eg > 0.01 {
+        let r = drop(cx, gpos, sg, eg, CTRL_GREEN, false, sg * 0.24);
+        if eg > 0.6 {
+            cx.hits.push((r.inflate(6.0, 6.0), Hit::Win(win, 1)));
+        }
+    }
+    let sr = D * (1.0 + 0.08 * hover_red);
+    let r = drop(cx, red, sr, 1.0, CTRL_RED, false, sr / 2.0);
+    cx.hits.push((r.inflate(6.0, 6.0), Hit::Win(win, 2)));
+}
+
+/// Iridescent soap-film rim and highlight for a bubble of radius r.
+pub fn bubble_rim(cx: &mut Ctx, c: Point, r: f64, alpha: f32) {
+    if alpha <= 0.01 || r <= 1.0 {
+        return;
+    }
+    let film = Gradient::new_sweep(c, 0.0, TAU as f32).with_stops([
+        rgb(255, 140, 200).with_alpha(alpha * 0.55),
+        rgb(140, 200, 255).with_alpha(alpha * 0.55),
+        rgb(160, 255, 200).with_alpha(alpha * 0.45),
+        rgb(255, 230, 140).with_alpha(alpha * 0.55),
+        rgb(255, 140, 200).with_alpha(alpha * 0.55),
+    ]);
+    cx.scene.stroke(&Stroke::new(2.5), Affine::IDENTITY, &film, None, &Circle::new(c, r - 1.5));
+    let arc = Arc::new(c, (r * 0.72, r * 0.72), PI * 1.08, PI * 0.32, 0.0);
+    cx.scene.stroke(&round_stroke(r * 0.07), Affine::IDENTITY, white(alpha * 0.75), None, &arc);
+}
+
+/// Bubble popping: a thin ring flies out and breaks into tiny drops that fall and fade (t = 0..1).
+pub fn bubble_pop(cx: &mut Ctx, c: Point, r: f64, t: f64) {
+    if !(0.0..1.0).contains(&t) {
+        return;
+    }
+    let fade = (1.0 - t) as f32;
+    let ring_r = r * (1.0 + 0.6 * ease(t * 2.0));
+    if t < 0.5 {
+        let a = (1.0 - t * 2.0) as f32;
+        let film = Gradient::new_sweep(c, 0.0, TAU as f32).with_stops([
+            rgb(255, 150, 210).with_alpha(a * 0.7),
+            rgb(140, 210, 255).with_alpha(a * 0.7),
+            rgb(170, 255, 210).with_alpha(a * 0.6),
+            rgb(255, 230, 150).with_alpha(a * 0.7),
+            rgb(255, 150, 210).with_alpha(a * 0.7),
+        ]);
+        cx.scene.stroke(&Stroke::new(2.0 * (1.0 - t * 2.0) + 0.3), Affine::IDENTITY, &film, None, &Circle::new(c, ring_r));
+    }
+    let palette = [rgb(255, 170, 220), rgb(160, 215, 255), rgb(180, 255, 220), rgb(255, 235, 170)];
+    for i in 0..22 {
+        let a = i as f64 / 22.0 * TAU + 0.3 * (i % 3) as f64;
+        let speed = 0.8 + 0.5 * ((i * 7) % 5) as f64 / 5.0;
+        let dist = r * (0.9 + 0.9 * speed * ease(t * 1.4));
+        let p = Point::new(c.x + a.cos() * dist, c.y + a.sin() * dist + 90.0 * t * t);
+        let size = (3.2 - 2.0 * t) * (0.6 + 0.4 * speed);
+        cx.scene.fill(Fill::NonZero, Affine::IDENTITY, palette[i % 4].with_alpha(fade * 0.9), None, &Circle::new(p, size.max(0.3)));
+        cx.scene.fill(Fill::NonZero, Affine::IDENTITY, white(fade * 0.8), None, &Circle::new(p - Vec2::new(size * 0.3, size * 0.3), size * 0.35));
+    }
+    cx.anim.busy = true;
 }

@@ -5,8 +5,8 @@ use vello::kurbo::Point;
 use crate::view::GlassPanel;
 use vello::wgpu::{self, Device, Queue, TextureFormat, TextureView};
 
-pub const MAX_PANELS: usize = 8;
-pub const SUPERSAMPLE: u32 = 2;
+pub const MAX_PANELS: usize = 16;
+pub const SUPERSAMPLE: u32 = 3;
 
 pub struct Layer {
     _tex: wgpu::Texture,
@@ -123,7 +123,7 @@ impl Compositor {
         });
         let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("glass uniforms"),
-            size: 32 + 32 * MAX_PANELS as u64,
+            size: 32 + 48 * MAX_PANELS as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -157,7 +157,7 @@ impl Compositor {
     /// Draws the composed frame. Panels and mouse are in physical pixels.
     pub fn draw(&self, device: &Device, queue: &Queue, out: &TextureView, scale: f64, mouse: Point, panels: &[GlassPanel]) {
         let t = self.targets.as_ref().unwrap();
-        let mut b: Vec<u8> = Vec::with_capacity(32 + 32 * MAX_PANELS);
+        let mut b: Vec<u8> = Vec::with_capacity(32 + 48 * MAX_PANELS);
         b.extend((t.size.0 as f32).to_le_bytes());
         b.extend((t.size.1 as f32).to_le_bytes());
         b.extend((scale as f32).to_le_bytes());
@@ -168,7 +168,9 @@ impl Compositor {
         for i in 0..MAX_PANELS {
             let p = panels.get(i).copied().unwrap_or_default();
             let r = p.rect;
-            for v in [r.x0, r.y0, r.x1, r.y1, p.radius, p.overlay as u8 as f64, p.strength, p.solo as u8 as f64] {
+            let group = if p.overlay { 2.0 } else if p.solo { 1.0 } else { 0.0 };
+            let t = p.tint;
+            for v in [r.x0, r.y0, r.x1, r.y1, p.radius, group, p.strength, p.triangle as u8 as f64, t[0], t[1], t[2], t[3]] {
                 b.extend((v as f32).to_le_bytes());
             }
         }
