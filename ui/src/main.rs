@@ -11,6 +11,7 @@ mod text;
 mod view;
 mod wallpaper;
 mod app;
+mod config;
 
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
@@ -31,7 +32,7 @@ use winit::window::{Window, WindowId};
 use compositor::{Compositor, SUPERSAMPLE};
 use text::{Fonts, Weight};
 use vello::peniko::{Fill, Mix};
-use view::{Anim, BLUE, Busy, Ctx, GlassPanel, Hit, IconKind, MENU_H, Node, RED, Style, TEAL, bubble_pop, bubble_rim, ink, menu_bar, rgb, window_controls};
+use view::{Anim, Busy, Ctx, GlassPanel, Hit, IconKind, MENU_H, Node, RED, Style, TEAL, accent, bubble_pop, bubble_rim, ink, menu_bar, rgb, settings, window_controls};
 
 const LEDS: [(&str, Color); 6] = [
     ("blue", rgb(10, 132, 255)),
@@ -44,9 +45,19 @@ const LEDS: [(&str, Color); 6] = [
 
 const CARD_W: f64 = 400.0;
 const KIT_W: f64 = 760.0;
-const GAP: f64 = 40.0;
 const CC_W: f64 = 340.0;
 const APP_W: f64 = 440.0;
+const CONFIG_W: f64 = 760.0;
+
+fn win_width(id: &str) -> f64 {
+    match id {
+        "card" => CARD_W,
+        "kit" => KIT_W,
+        "app" => APP_W,
+        "config" => CONFIG_W,
+        _ => CHROME_W,
+    }
+}
 
 /// Window for an Elo program's view: its title, then the view body.
 fn app_window(elo: &mut app::EloApp, width: f64) -> Node {
@@ -92,7 +103,7 @@ impl Bedroom {
                     id: "led", label: "LED color".into(),
                     colors: LEDS.iter().map(|l| l.1).collect(), selected: self.led,
                 },
-                Node::Button { id: "sleep", label: "Sleep mode".into(), style: Style::Filled(BLUE), busy: Busy::Idle },
+                Node::Button { id: "sleep", label: "Sleep mode".into(), style: Style::Filled(accent()), busy: Busy::Idle },
                 Node::Text(self.last.clone(), 13.0, Weight::Regular, ink(0.5)),
             ])),
         }
@@ -155,14 +166,14 @@ impl Kit {
                 Node::Divider,
                 Node::Section("BUTTONS".into()),
                 Node::Row(12.0, vec![
-                    btn("primary", "Continue", Style::Filled(BLUE)),
-                    btn("tinted", "Secondary", Style::Tinted(BLUE)),
+                    btn("primary", "Continue", Style::Filled(accent())),
+                    btn("tinted", "Secondary", Style::Tinted(accent())),
                     btn("glass", "Glass", Style::Glass),
                     btn("delete", "Delete", Style::Filled(RED)),
                 ]),
                 Node::Row(12.0, vec![
                     Node::Button { id: "sync", label: "Sync now".into(), style: Style::Filled(rgb(52, 170, 90)), busy: self.sync },
-                    btn("plain", "Learn more", Style::Plain(BLUE)),
+                    btn("plain", "Learn more", Style::Plain(accent())),
                 ]),
                 Node::Section("SELECTION".into()),
                 Node::Segmented { id: "seg", options: vec!["Day", "Week", "Month", "Year"], selected: self.seg },
@@ -211,6 +222,7 @@ fn dock() -> Node {
             icon("photos", IconKind::Photos),
             icon("studio", IconKind::Studio),
             icon("pixel", IconKind::Pixel),
+            icon("settings", IconKind::Settings),
         ])),
     }
 }
@@ -375,6 +387,47 @@ fn draw_window(cx: &mut Ctx, node: &Node, rect: Rect, m: &Morph, id: &'static st
     }
 }
 
+/// Places a window that is opening: to the right of the open ones when it fits; if not,
+/// the open windows slide left to make room — side by side and centered when they all
+/// fit, otherwise packed toward the left edge with the new one on the right.
+fn place(pos: &mut HashMap<&'static str, Vec2>, wins: &HashMap<&'static str, Win>, w: f64, id: &'static str) {
+    const MARGIN: f64 = 24.0;
+    const SEP: f64 = 32.0;
+    let nw = win_width(id);
+    let mut open: Vec<(&'static str, Vec2)> = pos
+        .iter()
+        .filter(|(k, _)| **k != id && wins.get(*k).is_some_and(|w| w.phase != Phase::Hidden))
+        .map(|(k, p)| (*k, *p))
+        .collect();
+    open.sort_by(|a, b| a.1.x.total_cmp(&b.1.x));
+    if open.is_empty() {
+        pos.insert(id, Vec2::new((w - nw) / 2.0, 0.0));
+        return;
+    }
+    let right = open.iter().map(|(k, p)| p.x + win_width(k)).fold(f64::MIN, f64::max);
+    if right + SEP + nw <= w - MARGIN {
+        pos.insert(id, Vec2::new(right + SEP, 0.0));
+        return;
+    }
+    let total: f64 = open.iter().map(|(k, _)| win_width(k)).sum::<f64>() + nw + SEP * open.len() as f64;
+    if total <= w - 2.0 * MARGIN {
+        let mut x = (w - total) / 2.0;
+        for (k, p) in &open {
+            pos.insert(k, Vec2::new(x, p.y));
+            x += win_width(k) + SEP;
+        }
+        pos.insert(id, Vec2::new(x, 0.0));
+    } else {
+        let nx = w - MARGIN - nw;
+        let shift = right + SEP - nx;
+        for (k, p) in &open {
+            pos.insert(k, Vec2::new((p.x - shift).max(MARGIN), p.y));
+        }
+        pos.insert(id, Vec2::new(nx, 0.0));
+    }
+}
+
+
 struct Gpu {
     window: Arc<Window>,
     surface: RenderSurface<'static>,
@@ -396,7 +449,11 @@ struct App {
     mouse: Point,
     pressed: Option<&'static str>,
     dragging: Option<Hit>,
-    offsets: HashMap<&'static str, Vec2>,
+    /// Window placement: x = left edge, y = offset from vertical center (see `place`).
+    pos: HashMap<&'static str, Vec2>,
+    /// Config: selected tab, and what its About tab shows.
+    cfg_tab: usize,
+    about: config::About,
     wins: HashMap<&'static str, Win>,
     /// An Elo program running its `view` in a window (`--app file.elo`).
     elo: Option<app::EloApp>,
@@ -440,12 +497,21 @@ impl App {
                         self.state.ac_cmd();
                     }
                     "vol" => self.kit.volume = v,
+                    "cfg:transl" => {
+                        config::update(|s| s.translucency = v / 100.0);
+                    }
+                    "cfg:dock" => {
+                        config::update(|s| s.dock_size = v);
+                    }
+                    "cfg:mag" => {
+                        config::update(|s| s.magnify_amount = v / 100.0);
+                    }
                     "bright" => self.brightness = v,
                     _ => {}
                 }
             }
             Hit::Panel(id) => {
-                self.offsets.insert(id, self.mouse.to_vec2() - self.grab);
+                self.pos.insert(id, self.mouse.to_vec2() - self.grab);
             }
             _ => {}
         }
@@ -476,13 +542,22 @@ impl App {
                 "wifi" => self.kit.wifi = !self.kit.wifi,
                 "bt" => self.kit.bt = !self.kit.bt,
                 "focus" => self.focus = !self.focus,
+                "cfg:magnify" => {
+                    config::update(|s| s.magnify = !s.magnify);
+                }
+                "cfg:motion" => {
+                    config::update(|s| s.reduce_motion = !s.reduce_motion);
+                }
                 "led" => {
                     self.state.led = (self.state.led + 1) % LEDS.len();
                     self.state.led_cmd();
                 }
                 _ => {}
             },
-            Hit::Swatch(i) => {
+            Hit::Swatch("cfg:accent", i) => {
+                config::update(|s| s.accent = i);
+            }
+            Hit::Swatch(_, i) => {
                 self.state.led = i;
                 self.state.led_cmd();
             }
@@ -491,6 +566,14 @@ impl App {
                 self.pressed = Some(id);
                 match id {
                     "seg" => self.kit.seg = i,
+                    "cfgnav" => self.cfg_tab = i,
+                    "cfg:theme" => {
+                        config::update(|s| s.dark = i == 1);
+                    }
+                    "cfg:wall" => {
+                        config::update(|s| s.wallpaper = i);
+                        self.wall = None;
+                    }
                     "check" => self.kit.checks[i] = !self.kit.checks[i],
                     "step" => self.kit.guests = (self.kit.guests + if i == 0 { -1 } else { 1 }).clamp(0, 99),
                     "chips" => self.kit.chips[i] = !self.kit.chips[i],
@@ -502,7 +585,7 @@ impl App {
                 self.drag(h);
             }
             Hit::Panel(id) if id != "dock" => {
-                self.grab = self.mouse.to_vec2() - self.offsets.get(id).copied().unwrap_or_default();
+                self.grab = self.mouse.to_vec2() - self.pos.get(id).copied().unwrap_or_default();
                 self.dragging = Some(h);
             }
             Hit::Panel(_) => {}
@@ -551,6 +634,7 @@ impl App {
                     }
                     "cc" => self.cc_open = !self.cc_open,
                     "home" => self.reopen("card"),
+                    "settings" => self.reopen("config"),
                     "browser" => {
                         if !self.chrome.as_mut().is_some_and(|c| c.alive()) {
                             match host::HostedApp::launch_chrome("https://www.google.com") {
@@ -587,13 +671,15 @@ impl App {
         let mut wall_layers = None;
         if self.wall.as_ref().map(|(s, _)| *s) != Some((pw, ph)) {
             let mut wall = Scene::new();
-            match &self.photo {
-                Some(img) => {
+            match (settings().wallpaper, &self.photo) {
+                (0, Some(img)) => {
                     let (iw, ih) = (img.image.width as f64, img.image.height as f64);
                     let k = (w / iw).max(h / ih);
                     wall.draw_image(img, Affine::translate(((w - iw * k) / 2.0, (h - ih * k) / 2.0)) * Affine::scale(k));
                 }
-                None => wallpaper::landscape(&mut wall, w, h),
+                (2, _) => wallpaper::gradient(&mut wall, w, h, false),
+                (3, _) => wallpaper::gradient(&mut wall, w, h, true),
+                _ => wallpaper::landscape(&mut wall, w, h),
             }
             let mut bg = Scene::new();
             bg.append(&wall, Some(Affine::scale(scale * ss as f64)));
@@ -620,6 +706,21 @@ impl App {
         if live {
             self.loader_t += self.anim.dt.min(0.1);
         }
+        // Windows that just became visible get a place; hidden ones give theirs up.
+        for id in ["card", "kit", "chrome", "app", "config"] {
+            if self.wins[id].phase == Phase::Hidden {
+                self.pos.remove(id);
+            } else if !self.pos.contains_key(id) {
+                place(&mut self.pos, &self.wins, w, id);
+            }
+        }
+        let shared = config::Shared {
+            brightness: self.brightness,
+            volume: self.kit.volume,
+            wifi: self.kit.wifi,
+            bt: self.kit.bt,
+            focus: self.focus,
+        };
         let mut cx = Ctx {
             scene: &mut layer,
             fonts: &self.fonts,
@@ -635,23 +736,17 @@ impl App {
         menu_bar(&mut cx, w, "Elo Home", &clock_text());
         let dw = dock.width().unwrap();
         let dh = dock.height(dw);
-        let x0 = (w - (CARD_W + GAP + KIT_W)) / 2.0;
         let top = 6.0 + MENU_H + 16.0;
         let area = h - dh - 30.0 - top;
         let mut kit_rect = Rect::ZERO;
         // Maximized windows are drawn last, on top.
-        let mut order = ["card", "kit", "chrome", "app"];
+        let mut order = ["card", "kit", "chrome", "app", "config"];
         let mut chrome_slot = None;
         order.sort_by_key(|id| self.wins[id].maximized);
         for id in order {
             let win = self.wins[id];
             let Some(morph) = win.morph(now) else { continue };
-            let (base_w, base_x) = match id {
-                "card" => (CARD_W, x0),
-                "app" => (APP_W, (w - APP_W) / 2.0),
-                "kit" => (KIT_W, x0 + CARD_W + GAP),
-                _ => (CHROME_W, (w - CHROME_W) / 2.0),
-            };
+            let base_w = win_width(id);
             let (m, _) = cx.anim.spring_with(&format!("max:{id}"), win.maximized as u8 as f64, 170.0, 0.72);
             let ww = base_w + (w - 80.0 - base_w) * m;
             let node = match id {
@@ -660,6 +755,7 @@ impl App {
                     None => continue,
                 },
                 "card" => self.state.body(ww),
+                "config" => config::body(self.cfg_tab, ww, &shared, &self.about),
                 "kit" => self.kit.body(self.loader_t, ww),
                 _ => {
                     let content_h = lerp(CHROME_H.min(area - 2.0 * HOST_PAD - HOST_TITLE), area - 2.0 * HOST_PAD - HOST_TITLE, m);
@@ -676,8 +772,11 @@ impl App {
                 }
             };
             let nh = node.height(ww);
-            let o = self.offsets.get(id).copied().unwrap_or_default();
-            let (nx, ny) = (base_x + o.x, top + ((area - nh) / 2.0).max(0.0) + o.y);
+            // Windows glide to their place (when opened, re-arranged or dragged).
+            let p = self.pos.get(id).copied().unwrap_or_default();
+            let (sx, _) = cx.anim.spring_with(&format!("winx:{id}"), p.x, 150.0, 0.8);
+            let (sy, _) = cx.anim.spring_with(&format!("winy:{id}"), p.y, 150.0, 0.8);
+            let (nx, ny) = (sx, top + ((area - nh) / 2.0).max(0.0) + sy);
             let (px, py) = (nx + (40.0 - nx) * m, ny + (top - ny) * m);
             let rect = Rect::new(px, py, px + ww, py + nh);
             if id == "kit" {
@@ -704,8 +803,8 @@ impl App {
                 child: Box::new(Node::Col(14.0, vec![
                     Node::Text("Control Center".into(), 17.0, Weight::Bold, ink(0.92)),
                     Node::Row(10.0, vec![
-                        tile("wifi", "Wi-Fi", if self.kit.wifi { "Elo-Home".into() } else { "Off".into() }, self.kit.wifi, BLUE),
-                        tile("bt", "Bluetooth", if self.kit.bt { "On".into() } else { "Off".into() }, self.kit.bt, BLUE),
+                        tile("wifi", "Wi-Fi", if self.kit.wifi { "Elo-Home".into() } else { "Off".into() }, self.kit.wifi, accent()),
+                        tile("bt", "Bluetooth", if self.kit.bt { "On".into() } else { "Off".into() }, self.kit.bt, accent()),
                     ]),
                     Node::Row(10.0, vec![
                         tile("focus", "Focus", if self.focus { "Do not disturb".into() } else { "Off".into() }, self.focus, rgb(94, 92, 230)),
@@ -771,7 +870,9 @@ impl App {
             }
         };
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
-        gpu.compositor.draw(&dev.device, &dev.queue, &view, scale, Point::ZERO, &panels);
+        // Theme and translucency travel to the glass shader in the (unused) pointer slot.
+        let look = Point::new(settings().dark as u8 as f64, settings().translucency);
+        gpu.compositor.draw(&dev.device, &dev.queue, &view, scale, look, &panels);
         gpu.window.pre_present_notify();
         dev.queue.present(frame);
 
@@ -872,6 +973,8 @@ impl ApplicationHandler for App {
         })
         .expect("renderer");
         let compositor = Compositor::new(&dev.device, surface.format);
+        self.about.gpu = dev.adapter().get_info().name;
+        self.about.screen = (size.width, size.height, window.scale_factor());
         if std::env::args().any(|a| a == "--open-chrome") {
             self.chrome = host::HostedApp::launch_chrome("https://www.google.com").ok();
             self.reopen("chrome");
@@ -940,6 +1043,7 @@ fn main() {
         app::EloApp::load(path).map_err(|e| eprintln!("elo: {e}")).ok()
     });
     let with_app = elo_app.is_some();
+    view::set_settings(config::load());
     let hidden = Win { phase: Phase::Hidden, maximized: false };
     let el = EventLoop::new().expect("event loop");
     let now = Instant::now();
@@ -967,12 +1071,15 @@ fn main() {
         mouse: Point::ZERO,
         pressed: None,
         dragging: None,
-        offsets: HashMap::new(),
+        pos: HashMap::new(),
+        cfg_tab: 0,
+        about: config::About { gpu: "—".into(), screen: (0, 0, 1.0) },
         wins: HashMap::from([
             ("card", if with_app { hidden } else { Win::default() }),
             ("kit", if with_app { hidden } else { Win::default() }),
             ("chrome", hidden),
             ("app", if with_app { Win::default() } else { hidden }),
+            ("config", hidden),
         ]),
         perf: (0.0, 0, now),
         kit_rect: Rect::ZERO,
@@ -989,4 +1096,75 @@ fn main() {
         last_frame: now,
     };
     el.run_app(&mut app).expect("run");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wins(open: &[&'static str]) -> HashMap<&'static str, Win> {
+        ["card", "kit", "chrome", "app", "config"]
+            .into_iter()
+            .map(|id| (id, Win { phase: if open.contains(&id) { Phase::Open } else { Phase::Hidden }, maximized: false }))
+            .collect()
+    }
+
+    fn span(pos: &HashMap<&'static str, Vec2>, id: &str) -> (f64, f64) {
+        let x = pos[id].x;
+        (x, x + win_width(id))
+    }
+
+    #[test]
+    fn first_window_is_centered() {
+        let mut pos = HashMap::new();
+        place(&mut pos, &wins(&["card"]), 1920.0, "card");
+        assert_eq!(pos["card"].x, (1920.0 - CARD_W) / 2.0);
+    }
+
+    #[test]
+    fn a_new_window_opens_beside_without_overlapping() {
+        let mut pos = HashMap::new();
+        let w = wins(&["card", "app"]);
+        place(&mut pos, &w, 1920.0, "card");
+        place(&mut pos, &w, 1920.0, "app");
+        let (c, a) = (span(&pos, "card"), span(&pos, "app"));
+        assert!(a.0 >= c.1 + 32.0, "app {a:?} must start after card {c:?}");
+        assert!(a.1 <= 1920.0 - 24.0, "app stays on screen");
+    }
+
+    #[test]
+    fn when_it_does_not_fit_the_open_ones_slide_left() {
+        let mut pos = HashMap::new();
+        let w = wins(&["card", "kit"]);
+        place(&mut pos, &w, 1920.0, "card");
+        let before = pos["card"].x;
+        place(&mut pos, &w, 1920.0, "kit");
+        let (c, k) = (span(&pos, "card"), span(&pos, "kit"));
+        assert!(pos["card"].x < before, "card moved left to make room");
+        assert!(k.0 >= c.1, "no overlap: {c:?} {k:?}");
+        // Side by side and centered as a group.
+        assert!(((c.0 - 0.0) - (1920.0 - k.1)).abs() < 1.0);
+    }
+
+    #[test]
+    fn too_many_windows_pack_left_and_the_new_one_takes_the_right() {
+        let mut pos = HashMap::new();
+        let w = wins(&["card", "kit", "config"]);
+        for id in ["card", "kit", "config"] {
+            place(&mut pos, &w, 1920.0, id);
+        }
+        let cfg = span(&pos, "config");
+        assert_eq!(cfg.1, 1920.0 - 24.0, "new window at the right edge");
+        assert!(span(&pos, "kit").1 <= cfg.0, "kit pushed left of config");
+        assert!(pos["card"].x >= 24.0, "nothing pushed off screen");
+    }
+
+    #[test]
+    fn hidden_windows_do_not_take_space() {
+        let mut pos = HashMap::new();
+        place(&mut pos, &wins(&["card", "app"]), 1920.0, "card");
+        // card was minimized: app opens centered as if alone.
+        place(&mut pos, &wins(&["app"]), 1920.0, "app");
+        assert_eq!(pos["app"].x, (1920.0 - APP_W) / 2.0);
+    }
 }

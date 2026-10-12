@@ -7,7 +7,7 @@ use elo::interp::{Interp, UiTree, Value};
 use vello::peniko::Color;
 
 use crate::text::Weight;
-use crate::view::{BLUE, Busy, Node, RED, Style, ink};
+use crate::view::{Busy, Node, RED, Style, accent, ink};
 
 /// What a control id refers to in the Elo program.
 #[derive(Clone, Copy, PartialEq)]
@@ -158,11 +158,11 @@ impl EloApp {
                     self.actions.insert(id, a.clone());
                 }
                 let style = match style.as_str() {
-                    "secondary" => Style::Tinted(BLUE),
+                    "secondary" => Style::Tinted(accent()),
                     "destructive" => Style::Filled(RED),
                     "glass" => Style::Glass,
-                    "plain" => Style::Plain(BLUE),
-                    _ => Style::Filled(BLUE),
+                    "plain" => Style::Plain(accent()),
+                    _ => Style::Filled(accent()),
                 };
                 Node::Button { id, label: text(t.args.first()), style, busy: Busy::Idle }
             }

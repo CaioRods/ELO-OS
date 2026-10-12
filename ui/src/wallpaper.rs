@@ -158,3 +158,24 @@ pub fn landscape(s: &mut Scene, w: f64, h: f64) {
     // Shoreline glow where the sun meets the water.
     soft(s, Rect::new(sx - w * 0.2, lake - h * 0.01, sx + w * 0.2, lake + h * 0.02), rgb(255, 210, 160).with_alpha(0.45), h * 0.015);
 }
+
+/// Soft gradient wallpapers: `dark` picks Graphite, otherwise Dusk.
+pub fn gradient(s: &mut Scene, w: f64, h: f64, dark: bool) {
+    let stops = if dark {
+        [rgb(28, 30, 38), rgb(44, 46, 58), rgb(20, 22, 30)]
+    } else {
+        [rgb(255, 196, 160), rgb(214, 140, 190), rgb(96, 110, 210)]
+    };
+    let g = Gradient::new_linear((0.0, 0.0), (w * 0.4, h)).with_stops(stops);
+    s.fill(Fill::NonZero, Affine::IDENTITY, &g, None, &Rect::new(0.0, 0.0, w, h));
+    // A few large soft lights give the glass something to bend.
+    let lights = if dark {
+        [(0.2, 0.25, rgb(90, 110, 255).with_alpha(0.35)), (0.8, 0.7, rgb(15, 157, 138).with_alpha(0.30)), (0.6, 0.15, rgb(200, 90, 255).with_alpha(0.22))]
+    } else {
+        [(0.15, 0.2, rgb(255, 236, 200).with_alpha(0.8)), (0.85, 0.75, rgb(120, 170, 255).with_alpha(0.55)), (0.55, 0.45, rgb(255, 150, 200).with_alpha(0.45))]
+    };
+    for (x, y, c) in lights {
+        let size = w.max(h) * 0.55;
+        soft(s, Rect::new(w * x - size / 2.0, h * y - size / 2.0, w * x + size / 2.0, h * y + size / 2.0), c, size / 4.0);
+    }
+}

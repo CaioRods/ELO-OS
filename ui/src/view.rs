@@ -14,13 +14,59 @@ pub const fn rgb(r: u8, g: u8, b: u8) -> Color {
     Color::from_rgba8(r, g, b, 255)
 }
 
-pub const BLUE: Color = rgb(10, 122, 255);
+/// System settings (the Config app). Read everywhere through `settings()`.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Settings {
+    pub dark: bool,
+    pub accent: usize,
+    /// 0 = frosted, 1 = clear glass.
+    pub translucency: f64,
+    pub wallpaper: usize,
+    pub dock_size: f64,
+    pub magnify: bool,
+    /// Extra scale of a dock icon under the pointer (0.25 = 25%).
+    pub magnify_amount: f64,
+    pub reduce_motion: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings { dark: false, accent: 0, translucency: 0.6, wallpaper: 0, dock_size: 54.0, magnify: true, magnify_amount: 0.25, reduce_motion: false }
+    }
+}
+
+thread_local! {
+    static SETTINGS: std::cell::Cell<Settings> = std::cell::Cell::new(Settings::default());
+}
+
+pub fn settings() -> Settings {
+    SETTINGS.with(|s| s.get())
+}
+
+pub fn set_settings(s: Settings) {
+    SETTINGS.with(|c| c.set(s));
+}
+
+pub const ACCENTS: [(&str, Color); 6] = [
+    ("Blue", rgb(10, 122, 255)),
+    ("Teal", rgb(15, 157, 138)),
+    ("Purple", rgb(140, 80, 230)),
+    ("Pink", rgb(255, 55, 120)),
+    ("Orange", rgb(255, 140, 20)),
+    ("Graphite", rgb(110, 110, 122)),
+];
+
+/// The accent color chosen in Config.
+pub fn accent() -> Color {
+    ACCENTS[settings().accent.min(ACCENTS.len() - 1)].1
+}
+
 pub const GREEN: Color = rgb(52, 199, 89);
 pub const RED: Color = rgb(255, 59, 48);
 
-/// Primary text color (near-black, never pure black).
+/// Primary text color: near-black in light mode, near-white in dark mode.
 pub fn ink(a: f32) -> Color {
-    rgb(22, 22, 28).with_alpha(a)
+    if settings().dark { rgb(242, 242, 247).with_alpha(a) } else { rgb(22, 22, 28).with_alpha(a) }
 }
 
 pub fn white(a: f32) -> Color {
@@ -75,6 +121,7 @@ pub enum IconKind {
     Studio,
     Pixel,
     Browser,
+    Settings,
 }
 
 #[derive(Clone, Copy)]
@@ -116,6 +163,10 @@ pub enum Node {
     Divider,
     /// Empty area of a fixed height (e.g. where a hosted native app sits).
     Space(f64),
+    /// A child with a fixed width (sidebars).
+    Fixed(f64, Box<Node>),
+    /// Sidebar item: (group id, index, label, selected).
+    Nav { id: &'static str, index: usize, label: String, selected: bool },
     Glass { id: &'static str, pad: f64, radius: f64, width: Option<f64>, child: Box<Node> },
 }
 
@@ -124,7 +175,7 @@ pub enum Hit {
     Toggle(&'static str),
     /// id, track start x, track end x, min, max
     Slider(&'static str, f64, f64, f64, f64),
-    Swatch(usize),
+    Swatch(&'static str, usize),
     Button(&'static str),
     /// Generic tap on a part of a control: (control id, index).
     Tap(&'static str, usize),
@@ -152,6 +203,8 @@ impl Anim {
     /// Low zeta overshoots and wobbles — used for the "water" feel.
     pub fn spring_with(&mut self, key: &str, target: f64, k: f64, zeta: f64) -> (f64, f64) {
         let dt = self.dt.min(1.0 / 30.0);
+        // Reduce motion: stiff, fully damped springs — things move, but never bounce.
+        let (k, zeta) = if settings().reduce_motion { (k * 3.0, zeta.max(1.0)) } else { (k, zeta) };
         let e = self.vals.entry(key.to_string()).or_insert((target, 0.0));
         let d = 2.0 * k.sqrt() * zeta;
         let steps = (dt / 0.002).ceil().max(1.0) as usize;
@@ -187,7 +240,10 @@ pub struct Ctx<'a> {
 }
 
 const LABEL: f64 = 15.0;
-const ICON: f64 = 54.0;
+/// Dock icon size, from Config.
+fn icon_size() -> f64 {
+    settings().dock_size
+}
 
 fn shadow(cx: &mut Ctx, r: Rect, radius: f64, alpha: f32, blur: f64, dy: f64) {
     let s = Rect::new(r.x0, r.y0 + dy, r.x1, r.y1 + dy);
@@ -292,6 +348,27 @@ fn icon_art(cx: &mut Ctx, kind: IconKind, r: Rect, tf: Affine) {
             play.close_path();
             fill(cx, rgb(94, 92, 230), play);
         }
+        IconKind::Settings => {
+            // Gear: a toothed ring around a hub.
+            let mut g = BezPath::new();
+            let teeth = 8;
+            for i in 0..teeth * 2 {
+                let a = i as f64 * PI / teeth as f64;
+                let r = if i % 2 == 0 { s * 0.33 } else { s * 0.26 };
+                let (a0, a1) = (a - PI / teeth as f64 * 0.45, a + PI / teeth as f64 * 0.45);
+                let p0 = Point::new(c.x + a0.cos() * r, c.y + a0.sin() * r);
+                let p1 = Point::new(c.x + a1.cos() * r, c.y + a1.sin() * r);
+                if i == 0 {
+                    g.move_to(p0);
+                } else {
+                    g.line_to(p0);
+                }
+                g.line_to(p1);
+            }
+            g.close_path();
+            fill(cx, white(0.96), g);
+            fill(cx, rgb(130, 132, 142), Circle::new(c, s * 0.12).to_path(0.01));
+        }
         IconKind::Browser => {
             // Globe: outline, equator, two meridians.
             let st = Stroke::new(s * 0.045);
@@ -325,6 +402,7 @@ fn icon_bg(kind: IconKind) -> (Color, Color) {
         IconKind::Studio => (rgb(160, 150, 255), rgb(88, 70, 220)),
         IconKind::Pixel => (rgb(255, 255, 255), rgb(232, 234, 242)),
         IconKind::Browser => (rgb(120, 200, 255), rgb(20, 110, 230)),
+        IconKind::Settings => (rgb(190, 192, 200), rgb(120, 122, 132)),
     }
 }
 
@@ -339,7 +417,8 @@ impl Node {
     /// Fixed width, if the node has one.
     pub fn width(&self) -> Option<f64> {
         match self {
-            Node::Icon { .. } => Some(ICON),
+            Node::Icon { .. } => Some(icon_size()),
+            Node::Fixed(w, _) => Some(*w),
             Node::Spinner | Node::Ring { .. } => Some(40.0),
             Node::Dots => Some(52.0),
             Node::Row(sp, kids) if kids.iter().all(|k| k.width().is_some()) => {
@@ -378,10 +457,12 @@ impl Node {
             Node::Stepper { .. } => 56.0,
             Node::Chips { .. } => 34.0,
             Node::Spinner | Node::Ring { .. } | Node::Bar { .. } | Node::Dots => 40.0,
-            Node::Icon { .. } => ICON,
+            Node::Icon { .. } => icon_size(),
             Node::Tile { .. } => 64.0,
             Node::Divider => 1.0,
             Node::Space(h) => *h,
+            Node::Fixed(fw, child) => child.height(*fw),
+            Node::Nav { .. } => 34.0,
             Node::Glass { pad, child, .. } => child.height(w - 2.0 * pad) + 2.0 * pad,
         }
     }
@@ -407,6 +488,23 @@ impl Node {
             Node::Text(t, size, weight, color) => cx.fonts.draw(cx.scene, t, *size, *weight, x, y, *color),
             Node::Section(t) => cx.fonts.draw(cx.scene, t, 12.0, Weight::Semibold, x, y, ink(0.45)),
             Node::Space(_) => {}
+            Node::Fixed(fw, child) => child.draw(cx, x, y, *fw),
+            Node::Nav { id, index, label, selected } => {
+                let r = Rect::new(x, y, x + w, y + 34.0);
+                let hover = r.contains(cx.mouse) as u8 as f64;
+                let (s, _) = cx.anim.spring_with(&format!("nav:{id}:{index}"), *selected as u8 as f64, 320.0, 0.8);
+                let (h, _) = cx.anim.spring_with(&format!("navh:{id}:{index}"), hover, 400.0, 1.0);
+                let rr = r.to_rounded_rect(10.0);
+                if h > 0.01 {
+                    cx.scene.fill(Fill::NonZero, Affine::IDENTITY, ink((0.06 * h) as f32), None, &rr);
+                }
+                if s > 0.01 {
+                    cx.scene.fill(Fill::NonZero, Affine::IDENTITY, &sheen(accent().with_alpha(s.min(1.0) as f32), r.y0, r.y1, 0.15), None, &rr);
+                }
+                let fg = mix(ink(0.85), white(1.0), s);
+                cx.fonts.draw(cx.scene, label, 14.0, if *selected { Weight::Semibold } else { Weight::Regular }, x + 12.0, y + 8.0, fg);
+                cx.hits.push((r, Hit::Tap(id, *index)));
+            }
             Node::Divider => {
                 cx.scene.fill(Fill::NonZero, Affine::IDENTITY, ink(0.10), None, &Rect::new(x, y, x + w, y + 1.0));
             }
@@ -447,7 +545,7 @@ impl Node {
                 let track = RoundedRect::new(x, ty - 3.0, x + w, ty + 3.0, 3.0);
                 cx.scene.fill(Fill::NonZero, Affine::IDENTITY, ink(0.12), None, &track);
                 let fill = Gradient::new_linear((x, 0.0), (x + w, 0.0))
-                    .with_stops([rgb(100, 210, 255).with_alpha(a), rgb(10, 132, 255).with_alpha(a)]);
+                    .with_stops([lighter(accent(), 0.45).with_alpha(a), accent().with_alpha(a)]);
                 let fill_end = kx.clamp(x + 3.0, x + w);
                 cx.scene.fill(Fill::NonZero, Affine::IDENTITY, &fill, None, &RoundedRect::new(x, ty - 3.0, fill_end, ty + 3.0, 3.0));
 
@@ -483,7 +581,7 @@ impl Node {
                     let g = Gradient::new_radial((px - 4.0, cy - 5.0), 18.0)
                         .with_stops([lighter(*c, 0.35), *c, darker(*c, 0.12)]);
                     cx.scene.fill(Fill::NonZero, Affine::IDENTITY, &g, None, &Circle::new((px, cy), rad));
-                    cx.hits.push((r.inflate(5.0, 5.0), Hit::Swatch(i)));
+                    cx.hits.push((r.inflate(5.0, 5.0), Hit::Swatch(id, i)));
                 }
             }
             Node::Button { id, label, style, busy } => {
@@ -568,7 +666,7 @@ impl Node {
                     let s = 0.6 + 0.4 * t.min(1.2);
                     let c = b.center();
                     let tf2 = tf * Affine::translate((c.x, c.y)) * Affine::scale(s) * Affine::translate((-c.x, -c.y));
-                    cx.scene.fill(Fill::NonZero, tf2, &sheen(BLUE.with_alpha(tc as f32), b.y0, b.y1, 0.25), None, &rr);
+                    cx.scene.fill(Fill::NonZero, tf2, &sheen(accent().with_alpha(tc as f32), b.y0, b.y1, 0.25), None, &rr);
                     check(cx, c, 13.0, ((t - 0.3) / 0.7).clamp(0.0, 1.0), white(1.0), tf);
                 }
                 cx.fonts.draw(cx.scene, label, 15.0, Weight::Regular, x + 32.0, y + 3.0, ink(0.88));
@@ -612,8 +710,8 @@ impl Node {
                     let down = cx.pressed == Some(id) && r.contains(cx.mouse);
                     let tf = press_tf(cx, &format!("{id}{i}"), r, down);
                     let rr = r.to_rounded_rect(17.0);
-                    cx.scene.fill(Fill::NonZero, tf, mix(ink(0.07), BLUE.with_alpha(0.18), t), None, &rr);
-                    let fg = mix(ink(0.75), darker(BLUE, 0.05), t);
+                    cx.scene.fill(Fill::NonZero, tf, mix(ink(0.07), accent().with_alpha(0.18), t), None, &rr);
+                    let fg = mix(ink(0.75), darker(accent(), 0.05), t);
                     cx.fonts.draw_tf(cx.scene, o, 14.0, Weight::Semibold, tf, cxp + 14.0, y + 8.0, fg);
                     cx.hits.push((r, Hit::Tap(id, i)));
                     cxp = r.x1 + 8.0;
@@ -629,7 +727,7 @@ impl Node {
                 };
                 if sweep > 0.001 {
                     let arc = Arc::new(c, (16.0, 16.0), start, sweep, 0.0);
-                    cx.scene.stroke(&round_stroke(4.0), Affine::IDENTITY, BLUE, None, &arc);
+                    cx.scene.stroke(&round_stroke(4.0), Affine::IDENTITY, accent(), None, &arc);
                 }
                 cx.anim.busy |= cx.live;
             }
@@ -645,7 +743,7 @@ impl Node {
                     }
                 };
                 if b > a {
-                    let g = Gradient::new_linear((x, 0.0), (x + w, 0.0)).with_stops([rgb(100, 210, 255), BLUE]);
+                    let g = Gradient::new_linear((x, 0.0), (x + w, 0.0)).with_stops([lighter(accent(), 0.45), accent()]);
                     cx.scene.push_layer(Fill::NonZero, Mix::Normal, 1.0, Affine::IDENTITY, &track);
                     cx.scene.fill(Fill::NonZero, Affine::IDENTITY, &g, None, &RoundedRect::new(x + w * a, ty - 3.0, x + w * b, ty + 3.0, 3.0));
                     cx.scene.pop_layer();
@@ -681,13 +779,15 @@ impl Node {
                 cx.hits.push((r, Hit::Toggle(id)));
             }
             Node::Icon { id, kind } => {
-                let r = Rect::new(x, y, x + ICON, y + ICON);
+                let icon = icon_size();
+                let r = Rect::new(x, y, x + icon, y + icon);
                 let hover = r.contains(cx.mouse);
                 let down = hover && cx.pressed == Some(id);
                 let (lift, _) = cx.anim.spring_with(&format!("icon:{id}"), if down { 0.6 } else if hover { 1.0 } else { 0.0 }, 260.0, 0.55);
                 let bc = Point::new(r.center().x, r.y1);
-                let tf = Affine::translate((bc.x, bc.y - 4.0 * lift)) * Affine::scale(1.0 + 0.14 * lift) * Affine::translate((-bc.x, -bc.y));
-                let rr = r.to_rounded_rect(ICON * 0.25);
+                let grow = if settings().magnify { settings().magnify_amount } else { 0.0 };
+                let tf = Affine::translate((bc.x, bc.y - 4.0 * lift * (grow / 0.14).min(2.0))) * Affine::scale(1.0 + grow * lift) * Affine::translate((-bc.x, -bc.y));
+                let rr = r.to_rounded_rect(icon * 0.25);
                 cx.scene.draw_blurred_rounded_rect(tf, Rect::new(r.x0 + 4.0, r.y0 + 6.0, r.x1 - 4.0, r.y1 + 3.0), rgb(0, 0, 0).with_alpha(0.20), 13.0, 5.0);
                 let (top, bottom) = icon_bg(*kind);
                 let g = Gradient::new_linear((0.0, r.y0), (0.0, r.y1)).with_stops([top, bottom]);

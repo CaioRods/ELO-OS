@@ -182,10 +182,17 @@ fn wall_glass(p: vec2<f32>, d: f32, n: vec2<f32>) -> vec3<f32> {
     );
     let crisp = vec3<f32>(sharp(uv + off * ca).r, sharp(uv + off).g, sharp(uv + off / ca).b);
     glass = mix(glass, crisp, 0.35 + 0.4 * disp);
-    // Vivid and clear on bright backgrounds; frosts a little more over dark ones.
+    // Light mode frosts toward white (more over dark backgrounds), dark mode toward graphite
+    // (more over bright ones), so text on the glass stays readable. Config's translucency
+    // scales the frost: u.mouse.x = dark mode (0|1), u.mouse.y = translucency (0..1).
     let lum = dot(textureSampleLevel(blur_tex, samp, uv, 0.0).rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
-    glass = vivid(glass, 1.25) * 1.03;
-    glass = mix(glass, vec3<f32>(1.0), 0.06 + 0.42 * clamp(0.75 - lum, 0.0, 0.75));
+    let dark = u.mouse.x;
+    let clear = u.mouse.y;
+    glass = vivid(glass, 1.25) * mix(1.03, 0.92, dark);
+    let light_frost = 0.06 + 0.42 * clamp(0.75 - lum, 0.0, 0.75);
+    let dark_frost = 0.30 + 0.45 * clamp(lum - 0.25, 0.0, 0.75);
+    let frost = clamp(mix(light_frost, dark_frost, dark) * (1.55 - 1.3 * clear), 0.0, 0.92);
+    glass = mix(glass, mix(vec3<f32>(1.0), vec3<f32>(0.10, 0.10, 0.12), dark), frost);
     let facing = dot(n, LIGHT);
     glass += vec3<f32>(0.08) * (1.0 - x) * max(facing, 0.0);
     glass *= 1.0 - 0.07 * (1.0 - x) * max(-facing, 0.0);
