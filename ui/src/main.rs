@@ -1,4 +1,4 @@
-//! ELO UI prototype: the "Bedroom" panel and a dock in Liquid Glass, rendered on the GPU.
+﻿//! ELO UI prototype: the "Bedroom" panel and a dock in Liquid Glass, rendered on the GPU.
 //!
 //! Frame pipeline:
 //!   wallpaper ──Vello──▶ bg layer (full res) + blur layer (1/4 res)
@@ -316,8 +316,8 @@ impl ApplicationHandler for App {
         }
         let attrs = Window::default_attributes()
             .with_title("ELO UI — Bedroom")
-            .with_inner_size(LogicalSize::new(520.0, 820.0))
-            .with_min_inner_size(LogicalSize::new(440.0, 760.0));
+            .with_inner_size(LogicalSize::new(520.0, 780.0))
+            .with_min_inner_size(LogicalSize::new(440.0, 720.0));
         let window = Arc::new(el.create_window(attrs).expect("window"));
         let size = window.inner_size();
         let surface = pollster::block_on(self.ctx.create_surface(
