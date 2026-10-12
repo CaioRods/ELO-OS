@@ -182,6 +182,8 @@ pub struct Ctx<'a> {
     pub active: Option<&'static str>,
     /// Seconds since start, for looping animations (spinners, loaders).
     pub time: f64,
+    /// Looping loaders only keep the screen redrawing while this is true.
+    pub live: bool,
 }
 
 const LABEL: f64 = 15.0;
@@ -237,7 +239,7 @@ fn spinner(cx: &mut Ctx, c: Point, r: f64, color: Color) {
         let alpha = 0.15 + 0.85 * (1.0 - age);
         cx.scene.stroke(&round_stroke(r * 0.2), Affine::IDENTITY, color.with_alpha(color.components[3] * alpha as f32), None, &p);
     }
-    cx.anim.busy = true;
+    cx.anim.busy |= cx.live;
 }
 
 fn icon_art(cx: &mut Ctx, kind: IconKind, r: Rect, tf: Affine) {
@@ -610,7 +612,7 @@ impl Node {
                     let arc = Arc::new(c, (16.0, 16.0), start, sweep, 0.0);
                     cx.scene.stroke(&round_stroke(4.0), Affine::IDENTITY, BLUE, None, &arc);
                 }
-                cx.anim.busy = true;
+                cx.anim.busy |= cx.live;
             }
             Node::Bar { progress } => {
                 let ty = y + 20.0;
@@ -629,7 +631,7 @@ impl Node {
                     cx.scene.fill(Fill::NonZero, Affine::IDENTITY, &g, None, &RoundedRect::new(x + w * a, ty - 3.0, x + w * b, ty + 3.0, 3.0));
                     cx.scene.pop_layer();
                 }
-                cx.anim.busy = true;
+                cx.anim.busy |= cx.live;
             }
             Node::Dots => {
                 for i in 0..3 {
@@ -637,7 +639,7 @@ impl Node {
                     let c = Point::new(x + 10.0 + i as f64 * 16.0, y + 24.0 - up * 8.0);
                     cx.scene.fill(Fill::NonZero, Affine::IDENTITY, ink((0.35 + 0.5 * up) as f32), None, &Circle::new(c, 5.0));
                 }
-                cx.anim.busy = true;
+                cx.anim.busy |= cx.live;
             }
             Node::Icon { id, kind } => {
                 let r = Rect::new(x, y, x + ICON, y + ICON);
@@ -765,4 +767,86 @@ pub fn bubble_pop(cx: &mut Ctx, c: Point, r: f64, t: f64) {
         cx.scene.fill(Fill::NonZero, Affine::IDENTITY, white(fade * 0.8), None, &Circle::new(p - Vec2::new(size * 0.3, size * 0.3), size * 0.35));
     }
     cx.anim.busy = true;
+}
+/// The Elo mark: two interlocked rings — a link.
+pub fn logo(cx: &mut Ctx, c: Point, size: f64, color: Color) {
+    let r = size * 0.32;
+    let w = size * 0.11;
+    let (a, b) = (Point::new(c.x - r * 0.55, c.y), Point::new(c.x + r * 0.55, c.y));
+    let ring = Stroke::new(w);
+    // Left ring in ink, right ring in the Elo teal; the left one passes over the right
+    // at the bottom crossing and under it at the top, so they read as linked.
+    cx.scene.stroke(&ring, Affine::IDENTITY, color, None, &Circle::new(a, r));
+    cx.scene.stroke(&ring, Affine::IDENTITY, TEAL, None, &Circle::new(b, r));
+    cx.scene.stroke(&ring, Affine::IDENTITY, color, None, &Arc::new(a, (r, r), PI * 0.08, PI * 0.42, 0.0));
+}
+
+/// Elo identity accent.
+pub const TEAL: Color = rgb(15, 157, 138);
+
+fn wifi_icon(cx: &mut Ctx, c: Point, color: Color) {
+    for (i, r) in [3.0, 6.5, 10.0].iter().enumerate() {
+        if i == 0 {
+            cx.scene.fill(Fill::NonZero, Affine::IDENTITY, color, None, &Circle::new((c.x, c.y + 4.0), 1.8));
+            continue;
+        }
+        let arc = Arc::new((c.x, c.y + 4.0), (*r, *r), -PI * 0.75, PI * 0.5, 0.0);
+        cx.scene.stroke(&round_stroke(1.7), Affine::IDENTITY, color, None, &arc);
+    }
+}
+
+fn sound_icon(cx: &mut Ctx, c: Point, color: Color) {
+    let mut p = BezPath::new();
+    p.move_to((c.x - 7.0, c.y - 2.5));
+    p.line_to((c.x - 4.0, c.y - 2.5));
+    p.line_to((c.x, c.y - 6.0));
+    p.line_to((c.x, c.y + 6.0));
+    p.line_to((c.x - 4.0, c.y + 2.5));
+    p.line_to((c.x - 7.0, c.y + 2.5));
+    p.close_path();
+    cx.scene.fill(Fill::NonZero, Affine::IDENTITY, color, None, &p);
+    for r in [3.5, 7.0] {
+        let arc = Arc::new((c.x + 1.0, c.y), (r, r), -PI * 0.3, PI * 0.6, 0.0);
+        cx.scene.stroke(&round_stroke(1.5), Affine::IDENTITY, color, None, &arc);
+    }
+}
+
+fn control_icon(cx: &mut Ctx, c: Point, color: Color) {
+    for (dy, knob_x) in [(-3.5, 3.0), (3.5, -3.0)] {
+        let pill = RoundedRect::new(c.x - 7.0, c.y + dy - 2.5, c.x + 7.0, c.y + dy + 2.5, 2.5);
+        cx.scene.stroke(&Stroke::new(1.3), Affine::IDENTITY, color, None, &pill);
+        cx.scene.fill(Fill::NonZero, Affine::IDENTITY, color, None, &Circle::new((c.x + knob_x, c.y + dy), 2.5));
+    }
+}
+
+pub const MENU_H: f64 = 32.0;
+
+/// Top menu bar: Elo mark and menus on the left, status and clock on the right.
+/// Returns the glass panel for the bar (it merges with windows that touch it).
+pub fn menu_bar(cx: &mut Ctx, w: f64, app: &str, clock: &str) {
+    let bar = Rect::new(6.0, 6.0, w - 6.0, 6.0 + MENU_H);
+    cx.glass.push(GlassPanel { rect: bar, radius: 12.0, overlay: false, strength: 1.0, solo: false, ..Default::default() });
+    let cy = bar.center().y;
+    logo(cx, Point::new(bar.x0 + 24.0, cy), 22.0, ink(0.9));
+    let mut x = bar.x0 + 46.0;
+    for (i, item) in [app, "File", "Edit", "View", "Window", "Help"].iter().enumerate() {
+        let wt = if i == 0 { Weight::Bold } else { Weight::Regular };
+        let tw = cx.fonts.width(item, 14.0, wt);
+        let r = Rect::new(x - 8.0, bar.y0 + 4.0, x + tw + 8.0, bar.y1 - 4.0);
+        let (h, _) = cx.anim.spring_with(&format!("menu:{i}"), r.contains(cx.mouse) as u8 as f64, 600.0, 1.0);
+        if h > 0.01 {
+            cx.scene.fill(Fill::NonZero, Affine::IDENTITY, ink((0.08 * h) as f32), None, &r.to_rounded_rect(7.0));
+        }
+        cx.fonts.draw(cx.scene, item, 14.0, wt, x, cy - 9.5, ink(0.9));
+        x += tw + 18.0;
+    }
+    let cw = cx.fonts.width(clock, 14.0, Weight::Semibold);
+    let mut rx = bar.x1 - 16.0 - cw;
+    cx.fonts.draw(cx.scene, clock, 14.0, Weight::Semibold, rx, cy - 9.5, ink(0.9));
+    rx -= 26.0;
+    control_icon(cx, Point::new(rx, cy), ink(0.85));
+    rx -= 30.0;
+    sound_icon(cx, Point::new(rx, cy), ink(0.85));
+    rx -= 30.0;
+    wifi_icon(cx, Point::new(rx, cy), ink(0.85));
 }

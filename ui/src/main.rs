@@ -23,13 +23,13 @@ use vello::{AaConfig, AaSupport, RenderParams, Renderer, RendererOptions, Scene}
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalSize};
 use winit::event::{ElementState, MouseButton, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::{Window, WindowId};
 
 use compositor::{Compositor, SUPERSAMPLE};
 use text::{Fonts, Weight};
 use vello::peniko::{Fill, Mix};
-use view::{Anim, BLUE, Busy, Ctx, GlassPanel, Hit, IconKind, Node, RED, Style, bubble_pop, bubble_rim, ink, rgb, window_controls};
+use view::{Anim, BLUE, Busy, Ctx, GlassPanel, Hit, IconKind, MENU_H, Node, RED, Style, bubble_pop, bubble_rim, ink, menu_bar, rgb, window_controls};
 
 const LEDS: [(&str, Color); 6] = [
     ("blue", rgb(10, 132, 255)),
@@ -300,6 +300,22 @@ impl Win {
     }
 }
 
+/// Menu-bar clock, e.g. "Seg 12 out  10:42".
+fn clock_text() -> String {
+    use chrono::{Datelike, Timelike};
+    let now = chrono::Local::now();
+    const DAYS: [&str; 7] = ["Seg", "Ter", "Qua", "Qui", "Sex", "Sáb", "Dom"];
+    const MONTHS: [&str; 12] = ["jan", "fev", "mar", "abr", "mai", "jun", "jul", "ago", "set", "out", "nov", "dez"];
+    format!(
+        "{} {} {}   {:02}:{:02}",
+        DAYS[now.weekday().num_days_from_monday() as usize],
+        now.day(),
+        MONTHS[now.month0() as usize],
+        now.hour(),
+        now.minute()
+    )
+}
+
 fn lerp(a: f64, b: f64, t: f64) -> f64 {
     a + (b - a) * t
 }
@@ -367,6 +383,11 @@ struct App {
     wins: HashMap<&'static str, Win>,
     /// --fps counters: (cpu seconds, frames, window start).
     perf: (f64, u32, Instant),
+    /// Where the Kit was last drawn, and the clock its loaders run on.
+    kit_rect: Rect,
+    loader_t: f64,
+    /// Next time the menu-bar clock needs a redraw.
+    next_tick: Instant,
     grab: Vec2,
     start: Instant,
     last_frame: Instant,
@@ -480,7 +501,6 @@ impl App {
         self.anim.dt = (now - self.last_frame).as_secs_f64();
         self.last_frame = now;
         self.anim.busy = false;
-        let time = (now - self.start).as_secs_f64();
         self.kit.tick();
 
         let (pw, ph) = (gpu.surface.config.width, gpu.surface.config.height);
@@ -522,6 +542,11 @@ impl App {
             _ if std::env::args().any(|a| a == "--hold-knob") => Some("temp"),
             _ => None,
         };
+        // Loaders in the Kit only run while the pointer is over it.
+        let live = self.kit_rect.contains(self.mouse) && self.wins["kit"].phase == Phase::Open;
+        if live {
+            self.loader_t += self.anim.dt.min(0.1);
+        }
         let mut cx = Ctx {
             scene: &mut layer,
             fonts: &self.fonts,
@@ -531,12 +556,16 @@ impl App {
             mouse: self.mouse,
             pressed: self.pressed,
             active,
-            time,
+            time: self.loader_t,
+            live,
         };
+        menu_bar(&mut cx, w, "Elo Home", &clock_text());
         let dw = dock.width().unwrap();
         let dh = dock.height(dw);
         let x0 = (w - (CARD_W + GAP + KIT_W)) / 2.0;
-        let area = h - dh - 30.0;
+        let top = 6.0 + MENU_H + 16.0;
+        let area = h - dh - 30.0 - top;
+        let mut kit_rect = Rect::ZERO;
         // Maximized windows are drawn last, on top.
         let mut order = ["card", "kit"];
         order.sort_by_key(|id| self.wins[id].maximized);
@@ -546,15 +575,20 @@ impl App {
             let (base_w, base_x) = if id == "card" { (CARD_W, x0) } else { (KIT_W, x0 + CARD_W + GAP) };
             let (m, _) = cx.anim.spring_with(&format!("max:{id}"), win.maximized as u8 as f64, 170.0, 0.72);
             let ww = base_w + (w - 80.0 - base_w) * m;
-            let node = if id == "card" { self.state.body(ww) } else { self.kit.body(time, ww) };
+            let node = if id == "card" { self.state.body(ww) } else { self.kit.body(self.loader_t, ww) };
             let nh = node.height(ww);
             let o = self.offsets.get(id).copied().unwrap_or_default();
-            let (nx, ny) = (base_x + o.x, ((area - nh) / 2.0).max(20.0) + o.y);
-            let (px, py) = (nx + (40.0 - nx) * m, ny + (30.0 - ny) * m);
-            draw_window(&mut cx, &node, Rect::new(px, py, px + ww, py + nh), &morph, id);
+            let (nx, ny) = (base_x + o.x, top + ((area - nh) / 2.0).max(0.0) + o.y);
+            let (px, py) = (nx + (40.0 - nx) * m, ny + (top - ny) * m);
+            let rect = Rect::new(px, py, px + ww, py + nh);
+            if id == "kit" {
+                kit_rect = rect;
+            }
+            draw_window(&mut cx, &node, rect, &morph, id);
         }
         dock.draw(&mut cx, (w - dw) / 2.0, h - dh - 16.0, dw);
         self.hits = cx.hits;
+        self.kit_rect = kit_rect;
         // Base panels first, overlay glass (lifted knobs) last.
         let mut panels: Vec<GlassPanel> = cx
             .glass
@@ -695,6 +729,19 @@ impl ApplicationHandler for App {
             _ => {}
         }
     }
+
+    /// Idle: sleep until the next minute so the clock updates without spending frames.
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        let now = Instant::now();
+        if now >= self.next_tick {
+            if let Some(gpu) = &self.gpu {
+                gpu.window.request_redraw();
+            }
+            let secs = 60 - chrono::Timelike::second(&chrono::Local::now()) as u64;
+            self.next_tick = now + std::time::Duration::from_secs(secs.max(1));
+        }
+        el.set_control_flow(ControlFlow::WaitUntil(self.next_tick));
+    }
 }
 
 fn main() {
@@ -726,6 +773,9 @@ fn main() {
         offsets: HashMap::new(),
         wins: HashMap::from([("card", Win::default()), ("kit", Win::default())]),
         perf: (0.0, 0, now),
+        kit_rect: Rect::ZERO,
+        loader_t: 0.0,
+        next_tick: now,
         grab: Vec2::ZERO,
         start: now,
         last_frame: now,
