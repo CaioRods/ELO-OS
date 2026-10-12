@@ -10,6 +10,7 @@ mod host;
 mod text;
 mod view;
 mod wallpaper;
+mod app;
 
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
@@ -45,6 +46,14 @@ const CARD_W: f64 = 400.0;
 const KIT_W: f64 = 760.0;
 const GAP: f64 = 40.0;
 const CC_W: f64 = 340.0;
+const APP_W: f64 = 440.0;
+
+/// Window for an Elo program's view: its title, then the view body.
+fn app_window(elo: &mut app::EloApp, width: f64) -> Node {
+    let mut items = vec![Node::Text(elo.title.clone(), 30.0, Weight::Bold, ink(0.95))];
+    items.extend(elo.body());
+    Node::Glass { id: "app", pad: 26.0, radius: 34.0, width: Some(width), child: Box::new(Node::Col(16.0, items)) }
+}
 const CHROME_W: f64 = 1100.0;
 const CHROME_H: f64 = 600.0;
 /// Title row + paddings of a hosted-app window, around the native content.
@@ -389,6 +398,8 @@ struct App {
     dragging: Option<Hit>,
     offsets: HashMap<&'static str, Vec2>,
     wins: HashMap<&'static str, Win>,
+    /// An Elo program running its `view` in a window (`--app file.elo`).
+    elo: Option<app::EloApp>,
     /// --fps counters: (cpu seconds, frames, window start).
     perf: (f64, u32, Instant),
     /// Where the Kit was last drawn, and the clock its loaders run on.
@@ -406,7 +417,6 @@ struct App {
     /// Next time the menu-bar clock needs a redraw.
     next_tick: Instant,
     grab: Vec2,
-    start: Instant,
     last_frame: Instant,
 }
 
@@ -420,6 +430,10 @@ impl App {
             Hit::Slider(id, x0, x1, min, max) => {
                 let f = ((self.mouse.x - x0) / (x1 - x0)).clamp(0.0, 1.0);
                 let v = (min + f * (max - min)).round();
+                if let Some(elo) = self.elo.as_mut().filter(|a| a.handles(id)) {
+                    elo.slide(id, v);
+                    return;
+                }
                 match id {
                     "temp" if v != self.state.temp => {
                         self.state.temp = v;
@@ -438,6 +452,21 @@ impl App {
     }
 
     fn press(&mut self, h: Hit) {
+        // Controls of the Elo program's view go to the program.
+        match h {
+            Hit::Toggle(id) | Hit::Tap(id, _) if self.elo.as_ref().is_some_and(|a| a.handles(id)) => {
+                let elo = self.elo.as_mut().unwrap();
+                match h {
+                    Hit::Tap(_, i) => {
+                        elo.tap(id, i);
+                        self.pressed = Some(id);
+                    }
+                    _ => elo.toggle(id),
+                }
+                return;
+            }
+            _ => {}
+        }
         match h {
             Hit::Toggle(id) => match id {
                 "ac" => {
@@ -504,6 +533,11 @@ impl App {
     fn release(&mut self) {
         if let Some(id) = self.pressed.take() {
             if matches!(self.hit_at(self.mouse), Some(Hit::Button(b)) if b == id) {
+                if let Some(elo) = self.elo.as_mut().filter(|a| a.handles(id)) {
+                    elo.press(id);
+                    self.dragging = None;
+                    return;
+                }
                 match id {
                     "sleep" => {
                         self.state.ac_on = true;
@@ -606,7 +640,7 @@ impl App {
         let area = h - dh - 30.0 - top;
         let mut kit_rect = Rect::ZERO;
         // Maximized windows are drawn last, on top.
-        let mut order = ["card", "kit", "chrome"];
+        let mut order = ["card", "kit", "chrome", "app"];
         let mut chrome_slot = None;
         order.sort_by_key(|id| self.wins[id].maximized);
         for id in order {
@@ -614,12 +648,17 @@ impl App {
             let Some(morph) = win.morph(now) else { continue };
             let (base_w, base_x) = match id {
                 "card" => (CARD_W, x0),
+                "app" => (APP_W, (w - APP_W) / 2.0),
                 "kit" => (KIT_W, x0 + CARD_W + GAP),
                 _ => (CHROME_W, (w - CHROME_W) / 2.0),
             };
             let (m, _) = cx.anim.spring_with(&format!("max:{id}"), win.maximized as u8 as f64, 170.0, 0.72);
             let ww = base_w + (w - 80.0 - base_w) * m;
             let node = match id {
+                "app" => match self.elo.as_mut() {
+                    Some(elo) => app_window(elo, ww),
+                    None => continue,
+                },
                 "card" => self.state.body(ww),
                 "kit" => self.kit.body(self.loader_t, ww),
                 _ => {
@@ -895,6 +934,13 @@ impl ApplicationHandler for App {
 }
 
 fn main() {
+    // `elo-ui --app file.elo` opens an Elo program's view as a window.
+    let args: Vec<String> = std::env::args().collect();
+    let elo_app = args.iter().position(|a| a == "--app").and_then(|i| args.get(i + 1)).and_then(|path| {
+        app::EloApp::load(path).map_err(|e| eprintln!("elo: {e}")).ok()
+    });
+    let with_app = elo_app.is_some();
+    let hidden = Win { phase: Phase::Hidden, maximized: false };
     let el = EventLoop::new().expect("event loop");
     let now = Instant::now();
     let mut app = App {
@@ -902,6 +948,7 @@ fn main() {
         gpu: None,
         fonts: Fonts::load(),
         photo: load_photo(),
+        elo: elo_app,
         wall: None,
         state: Bedroom { ac_on: true, temp: 23.0, led: 0, last: "Drag the panels — the glass bends what is behind it".into() },
         kit: Kit {
@@ -922,9 +969,10 @@ fn main() {
         dragging: None,
         offsets: HashMap::new(),
         wins: HashMap::from([
-            ("card", Win::default()),
-            ("kit", Win::default()),
-            ("chrome", Win { phase: Phase::Hidden, maximized: false }),
+            ("card", if with_app { hidden } else { Win::default() }),
+            ("kit", if with_app { hidden } else { Win::default() }),
+            ("chrome", hidden),
+            ("app", if with_app { Win::default() } else { hidden }),
         ]),
         perf: (0.0, 0, now),
         kit_rect: Rect::ZERO,
@@ -938,7 +986,6 @@ fn main() {
         brightness: 70.0,
         next_tick: now,
         grab: Vec2::ZERO,
-        start: now,
         last_frame: now,
     };
     el.run_app(&mut app).expect("run");

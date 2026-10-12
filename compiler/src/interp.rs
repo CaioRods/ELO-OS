@@ -50,6 +50,27 @@ pub enum Value {
     Instance(Rc<RefCell<Instance>>),
     EnumType(Rc<EnumDef>),
     Case(Rc<str>),
+    /// `$name`: a two-way binding to a variable.
+    Binding(Rc<str>),
+}
+
+/// A view evaluated for display: what the host (ELO UI) draws.
+#[derive(Debug, Clone)]
+pub struct UiTree {
+    pub kind: String,
+    /// Positional arguments: `Text("Hi")` → ["Hi"].
+    pub args: Vec<Value>,
+    /// Labeled arguments: `spacing: 8`, `value: $temp`.
+    pub named: Vec<(String, Value)>,
+    pub children: Vec<UiTree>,
+    /// Button action, callable with `Interp::call_action`.
+    pub action: Option<Value>,
+}
+
+impl UiTree {
+    pub fn get(&self, name: &str) -> Option<&Value> {
+        self.named.iter().find(|(n, _)| n == name).map(|(_, v)| v)
+    }
 }
 
 impl Value {
@@ -71,6 +92,7 @@ impl Value {
             Value::Instance(i) => i.borrow().def.name.clone(),
             Value::EnumType(d) => format!("enum {}", d.name),
             Value::Case(_) => "Case".into(),
+            Value::Binding(_) => "Binding".into(),
         }
     }
 
@@ -146,6 +168,7 @@ impl fmt::Display for Value {
             }
             Value::EnumType(d) => write!(f, "<enum {}>", d.name),
             Value::Case(c) => write!(f, ".{c}"),
+            Value::Binding(n) => write!(f, "${n}"),
         }
     }
 }
@@ -226,6 +249,7 @@ pub struct Interp {
     start: Instant,
     watchers: Vec<Watcher>,
     checking: bool,
+    views: HashMap<String, Rc<ViewDef>>,
 }
 
 impl Interp {
@@ -240,7 +264,96 @@ impl Interp {
             start: Instant::now(),
             watchers: Vec::new(),
             checking: false,
+            views: HashMap::new(),
         }
+    }
+
+    // ── Host API (used by ELO UI to run views) ──────────────────────────────────────
+
+    /// Runs the top-level statements (declaring views and their state), without timers.
+    pub fn load(&mut self, prog: &[Stmt]) -> R<()> {
+        self.exec_block(prog).map(|_| ())
+    }
+
+    /// Names of the views the program declared, in no particular order.
+    pub fn view_names(&self) -> Vec<String> {
+        self.views.keys().cloned().collect()
+    }
+
+    /// Evaluates a view body with the current state.
+    pub fn render(&mut self, view: &str) -> R<Vec<UiTree>> {
+        let def = self.views.get(view).cloned().ok_or_else(|| EloError::new(0, format!("no view named '{view}'")))?;
+        self.ui_nodes(&def.body)
+    }
+
+    pub fn get_var(&self, name: &str) -> Option<Value> {
+        self.lookup(name).map(|s| s.val.clone())
+    }
+
+    /// Sets a state variable (from a binding) and runs any `when` it triggers.
+    pub fn set_var(&mut self, name: &str, val: Value) -> R<()> {
+        match self.globals.get_mut(name) {
+            Some(s) => s.val = val,
+            None => return Err(EloError::new(0, format!("'{name}' is not defined"))),
+        }
+        self.check_watchers()
+    }
+
+    pub fn call_action(&mut self, action: &Value) -> R<()> {
+        self.call(action.clone(), Vec::new(), 0)?;
+        self.check_watchers()
+    }
+
+    fn ui_nodes(&mut self, nodes: &[UiNode]) -> R<Vec<UiTree>> {
+        let mut out = Vec::new();
+        for n in nodes {
+            match n {
+                UiNode::Comp { kind, args, children, action, .. } => {
+                    let mut t = UiTree { kind: kind.clone(), args: Vec::new(), named: Vec::new(), children: Vec::new(), action: None };
+                    for a in args {
+                        let v = self.eval(&a.value)?;
+                        match &a.label {
+                            Some(l) => t.named.push((l.clone(), v)),
+                            None => t.args.push(v),
+                        }
+                    }
+                    t.children = self.ui_nodes(children)?;
+                    if let Some(body) = action {
+                        let def = Rc::new(FnDef { name: "action".into(), params: Vec::new(), param_types: Vec::new(), ret: None, body: (**body).clone(), line: 0 });
+                        t.action = Some(Value::Fn(Rc::new(Func { def, captured: self.frames.last().cloned(), this: None })));
+                    }
+                    out.push(t);
+                }
+                UiNode::If { cond, then, els, line } => {
+                    if self.bool(cond, *line)? {
+                        out.extend(self.ui_nodes(then)?);
+                    } else if let Some(e) = els {
+                        out.extend(self.ui_nodes(e)?);
+                    }
+                }
+                UiNode::For { var, iter, body, line } => {
+                    let items: Vec<Value> = match self.eval(iter)? {
+                        Value::List(l) => l.borrow().clone(),
+                        Value::Range(a, b, inc) => {
+                            let end = if inc { b + 1.0 } else { b };
+                            let mut v = Vec::new();
+                            let mut x = a;
+                            while x < end {
+                                v.push(Value::Num(x));
+                                x += 1.0;
+                            }
+                            v
+                        }
+                        v => return Err(EloError::new(*line, format!("cannot loop over a {}", v.type_name()))),
+                    };
+                    for item in items {
+                        self.declare(var, item, false);
+                        out.extend(self.ui_nodes(body)?);
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 
     pub fn run(&mut self, prog: &[Stmt]) -> R<()> {
@@ -424,6 +537,13 @@ impl Interp {
             }
             Stmt::Struct(def) => self.declare(&def.name, Value::StructType(def.clone()), false),
             Stmt::Enum(def) => self.declare(&def.name, Value::EnumType(def.clone()), false),
+            Stmt::View(def) => {
+                for (name, value, _) in &def.states {
+                    let v = self.eval(value)?.copied();
+                    self.declare(name, v, true);
+                }
+                self.views.insert(def.name.clone(), def.clone());
+            }
             Stmt::Return(e, _) => {
                 let v = match e {
                     Some(e) => self.eval(e)?,
@@ -633,6 +753,12 @@ impl Interp {
             }
             Expr::Range(a, b, inc, line) => Value::Range(self.num(a, *line)?, self.num(b, *line)?, *inc),
             Expr::Case(name, _) => Value::Case(name.as_str().into()),
+            Expr::Binding(name, line) => {
+                if self.lookup(name).is_none() {
+                    return Err(self.undefined(name, *line));
+                }
+                Value::Binding(name.as_str().into())
+            }
             Expr::Closure(def) => {
                 let captured = self.frames.last().cloned();
                 Value::Fn(Rc::new(Func { def: def.clone(), captured, this: None }))

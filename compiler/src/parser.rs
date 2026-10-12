@@ -270,6 +270,7 @@ impl Parser {
                     return Ok(Stmt::Enum(Rc::new(EnumDef { name, cases })));
                 }
                 "if" => return self.if_stmt(),
+                "view" => return self.view(),
                 "while" => {
                     self.next();
                     let cond = self.expr()?;
@@ -377,6 +378,93 @@ impl Parser {
         }
         self.expect_newline()?;
         Ok(Stmt::Expr(e))
+    }
+
+    /// `view Name` + indented `state` lines and components.
+    fn view(&mut self) -> R<Stmt> {
+        let line = self.next().line;
+        let name = self.expect_ident("a view name")?;
+        self.open_block()?;
+        let (mut states, mut body) = (Vec::new(), Vec::new());
+        while !self.close_block() {
+            if self.is_kw("state") {
+                let l = self.next().line;
+                let n = self.expect_ident("a state name")?;
+                self.opt_type()?;
+                self.expect_sym("=")?;
+                let v = self.expr()?;
+                self.expect_newline()?;
+                states.push((n, v, l));
+            } else {
+                body.push(self.ui_node()?);
+            }
+        }
+        Ok(Stmt::View(Rc::new(ViewDef { name, states, body, line })))
+    }
+
+    fn ui_block(&mut self) -> R<Vec<UiNode>> {
+        self.open_block()?;
+        let mut v = Vec::new();
+        while !self.close_block() {
+            v.push(self.ui_node()?);
+        }
+        Ok(v)
+    }
+
+    /// A component line, or `if`/`for` producing components.
+    fn ui_node(&mut self) -> R<UiNode> {
+        let line = self.line();
+        if self.is_kw("if") {
+            self.next();
+            let cond = self.expr()?;
+            let then = self.ui_block()?;
+            let els = if self.is_kw("else") {
+                self.next();
+                if self.is_kw("if") {
+                    Some(vec![self.ui_node()?])
+                } else {
+                    Some(self.ui_block()?)
+                }
+            } else {
+                None
+            };
+            return Ok(UiNode::If { cond, then, els, line });
+        }
+        if self.is_kw("for") {
+            self.next();
+            let var = self.expect_ident("a loop variable")?;
+            if !self.is_kw("in") {
+                return Err(EloError::new(self.line(), "expected 'in'"));
+            }
+            self.next();
+            let iter = self.expr()?;
+            let body = self.ui_block()?;
+            return Ok(UiNode::For { var, iter, body, line });
+        }
+        let kind = self.expect_ident("a component (Text, VStack, Button...)")?;
+        if !kind.starts_with(char::is_uppercase) {
+            return Err(EloError::new(line, format!("'{kind}' is not a component"))
+                .hint("components start with a capital letter: Text, VStack, Toggle, Button..."));
+        }
+        let args = if self.is_sym("(") {
+            self.next();
+            self.args()?
+        } else {
+            Vec::new()
+        };
+        let has_block = matches!(self.peek(), Tok::Newline) && matches!(self.peek_at(1), Tok::Indent);
+        let (mut children, mut action) = (Vec::new(), None);
+        if has_block {
+            // Buttons take an action (statements); every other component takes children.
+            if kind == "Button" {
+                action = Some(Rc::new(self.block()?));
+            } else {
+                children = self.ui_block()?;
+            }
+        } else {
+            self.expect_newline()?;
+        }
+        Ok(UiNode::Comp { kind, args, children, action, line })
     }
 
     fn if_stmt(&mut self) -> R<Stmt> {
@@ -673,6 +761,10 @@ impl Parser {
                     Tok::Num(n) => {
                         self.next();
                         Ok(Expr::Var(format!("${n}"), line))
+                    }
+                    Tok::Ident(name) => {
+                        self.next();
+                        Ok(Expr::Binding(name, line))
                     }
                     _ => Err(EloError::new(line, "expected a number after '$'").hint("use $0, $1 inside a closure")),
                 }

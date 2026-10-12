@@ -148,11 +148,6 @@ impl Anim {
         self.vals.get(key).map_or(0.0, |v| v.0)
     }
 
-    /// Snappy, nearly critically damped spring.
-    pub fn spring(&mut self, key: &str, target: f64) -> f64 {
-        self.spring_with(key, target, 300.0, 0.82).0
-    }
-
     /// Spring with stiffness `k` and damping ratio `zeta`; returns (value, velocity).
     /// Low zeta overshoots and wobbles — used for the "water" feel.
     pub fn spring_with(&mut self, key: &str, target: f64, k: f64, zeta: f64) -> (f64, f64) {

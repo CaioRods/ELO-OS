@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2021"
 description = "Elo language — v0 interpreter"
 
+[lib]
+name = "elo"
+path = "src/lib.rs"
+
 [[bin]]
 name = "elo"
 path = "src/main.rs"

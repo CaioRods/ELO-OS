@@ -425,6 +425,64 @@ impl Checker {
                 self.cond(cond, *line, "a when condition");
                 self.scoped(|c| c.block(body));
             }
+            Stmt::View(def) => {
+                // State variables are mutable and visible to the rest of the program.
+                for (name, value, _) in &def.states {
+                    let t = match self.infer(value) {
+                        Ty::Nil => Ty::Optional(Box::new(Ty::Any)),
+                        t => t,
+                    };
+                    self.declare(name, t, true);
+                }
+                self.scoped(|c| c.ui(&def.body));
+            }
+        }
+    }
+
+    fn ui(&mut self, nodes: &[UiNode]) {
+        const KNOWN: [&str; 16] = [
+            "VStack", "HStack", "Text", "Section", "Divider", "Toggle", "Slider", "Button", "Segmented",
+            "Checkbox", "Stepper", "Spinner", "Progress", "Spacer", "Chips", "Swatches",
+        ];
+        for n in nodes {
+            match n {
+                UiNode::Comp { kind, args, children, action, line } => {
+                    if !KNOWN.contains(&kind.as_str()) {
+                        self.err_hint(*line, format!("unknown component '{kind}'"), format!("components: {}", KNOWN.join(", ")));
+                    }
+                    for a in args {
+                        self.infer(&a.value);
+                    }
+                    self.ui(children);
+                    if let Some(body) = action {
+                        self.rets.push(None);
+                        self.scoped(|c| c.block(body));
+                        self.rets.pop();
+                    }
+                }
+                UiNode::If { cond, then, els, line } => {
+                    self.cond(cond, *line, "an if condition");
+                    self.ui(then);
+                    if let Some(e) = els {
+                        self.ui(e);
+                    }
+                }
+                UiNode::For { var, iter, body, line } => {
+                    let item = match self.infer(iter) {
+                        Ty::List(t) => *t,
+                        Ty::Range => Ty::Num,
+                        Ty::Any => Ty::Any,
+                        t => {
+                            self.err(*line, format!("cannot loop over a {t}"));
+                            Ty::Any
+                        }
+                    };
+                    self.scoped(|c| {
+                        c.declare(var, item, false);
+                        c.ui(body);
+                    });
+                }
+            }
         }
     }
 
@@ -780,6 +838,17 @@ impl Checker {
                 Ty::Range
             }
             Expr::Case(c, _) => Ty::Case(c.clone()),
+            Expr::Binding(name, line) => match self.lookup(name).cloned() {
+                Some(v) if v.mutable => v.ty,
+                Some(_) => {
+                    self.err_hint(*line, format!("'${name}' binds to a constant"), format!("declare it with 'var' or 'state'"));
+                    Ty::Any
+                }
+                None => {
+                    self.undefined(name, *line);
+                    Ty::Any
+                }
+            },
             Expr::Closure(def) => self.closure_ty(def, &[]),
             Expr::Un(op, x, line) => {
                 let t = self.infer(x);

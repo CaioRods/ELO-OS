@@ -966,6 +966,7 @@ impl Compiler {
             }
             Stmt::Fn(_) => return Err("functions declared inside functions or blocks".into()),
             Stmt::Struct(_) | Stmt::Enum(_) => return Err("types declared inside functions or blocks".into()),
+            Stmt::View(_) => return Err("views (they run in ELO UI)".into()),
         }
         Ok(())
     }
@@ -1024,6 +1025,7 @@ impl Compiler {
                 let k = self.konst(V::Case(c.as_str().into()));
                 self.emit(Op::Const(k));
             }
+            Expr::Binding(..) => return Err("bindings".into()),
             Expr::Range(a, b, inc, line) => {
                 self.line = *line as u32;
                 self.expr(a)?;

@@ -92,6 +92,8 @@ pub enum Expr {
     Closure(Rc<FnDef>),
     /// `.cool` — an enum case.
     Case(String, usize),
+    /// `$temp` — a two-way binding to a variable (used by views).
+    Binding(String, usize),
 }
 
 #[derive(Debug)]
@@ -158,4 +160,24 @@ pub enum Stmt {
     Every { amount: Expr, unit_ms: f64, times: Option<Expr>, body: Block, line: usize },
     /// `when cond` — runs the block each time cond becomes true.
     When { cond: Rc<Expr>, body: Block, line: usize },
+    /// `view Name` — a SwiftUI-style screen: state plus a tree of components.
+    View(Rc<ViewDef>),
+}
+
+#[derive(Debug)]
+pub struct ViewDef {
+    pub name: String,
+    /// `state name = value` declarations (name, initial value, line).
+    pub states: Vec<(String, Expr, usize)>,
+    pub body: Vec<UiNode>,
+    pub line: usize,
+}
+
+/// One element of a view body.
+#[derive(Debug, Clone)]
+pub enum UiNode {
+    /// `Text("Hi", style: .title)`, `VStack(spacing: 8)` + children, `Button("Go")` + action.
+    Comp { kind: String, args: Vec<Arg>, children: Vec<UiNode>, action: Option<Block>, line: usize },
+    If { cond: Expr, then: Vec<UiNode>, els: Option<Vec<UiNode>>, line: usize },
+    For { var: String, iter: Expr, body: Vec<UiNode>, line: usize },
 }

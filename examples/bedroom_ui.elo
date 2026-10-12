@@ -1,32 +1,41 @@
-// ELO UI — target syntax for the Bedroom panel.
-// The prototype in ui/src/main.rs renders exactly this view.
-use casa
+// ELO UI — the Bedroom panel written in Elo.
+// Open it with:  elo-ui --app examples/bedroom_ui.elo
+
+let colors = ["blue", "purple", "red", "green", "warm"]
 
 view Bedroom
-    state acOn = false
-    state temp = 24
-    state led = blue
+    state acOn = true
+    state temp = 23
+    state led = 0
+    state guests = 2
+    state night = false
 
-    Glass padding: 26, radius: 30
-        VStack spacing: 18
-            VStack spacing: 2
-                Text "Bedroom"
-                    .font(.title, weight: .bold)
-                Text "Elo Home · 2 devices"
-                    .secondary()
-            Divider
-            Toggle "Air conditioner", value: $acOn
-            Slider "Temperature", value: $temp, range: 16...30, unit: "°C"
-                .disabled(not acOn)
-            ColorPicker "LED color", value: $led,
-                options: [blue, purple, red, green, warm, white]
-            Button "Sleep mode", style: .prominent
-                acOn = true
-                temp = 22
-                led = red
+    VStack(spacing: 16)
+        Text("Elo Home · 2 devices", style: .caption)
+        Divider()
+        Toggle("Air conditioner", value: $acOn)
+        if acOn
+            Slider("Temperature", value: $temp, min: 16, max: 30, unit: "°C")
+            Text(comfort(temp), style: .caption)
+        Segmented(colors, value: $led)
+        HStack(spacing: 20)
+            Checkbox("Night mode", value: $night)
+            Stepper("Guests", value: $guests)
+        Button("Sleep mode", style: .primary)
+            acOn = true
+            temp = 22
+            led = 2
+            night = true
+        Text("LED: {colors[led]} · {guests} guests", style: .caption)
 
-    on change(acOn, temp)
-        casa.bedroom.ac.set(on: acOn, temp: temp)
+fn comfort(t: Num) -> Text
+    match t
+        case 16..<20
+            return "Cool — good for sleeping"
+        case 20...24
+            return "Comfortable"
+        else
+            return "Warm"
 
-    on change(led)
-        casa.bedroom.led.color = led
+when temp > 27
+    print("→ casa.bedroom.ac warning: {temp}°C is high")

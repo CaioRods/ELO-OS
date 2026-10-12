@@ -9,6 +9,7 @@ name = "elo-ui"
 path = "src/main.rs"
 
 [dependencies]
+elo = { path = "../compiler" }
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 pollster = "1.0.1"

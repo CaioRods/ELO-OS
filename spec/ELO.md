@@ -1,4 +1,4 @@
-# Elo — Language Reference (v0.4)
+# Elo — Language Reference (v0.5)
 
 Elo is the language of Elo OS: readable like Swift, small enough for an AI to write without
 mistakes, with home automation and time built in. Blocks are defined by indentation (4 spaces).
@@ -165,7 +165,41 @@ function or type declared *inside* another function; `--engine` shows which one 
 
 Flags: `--vm` (require the VM), `--tree` (force the interpreter), `--engine` (show which ran).
 Every example must print the same on both engines. `ELO_DUMP=1` prints the bytecode.
-## 11. Errors for humans and AIs ✅
+## 11. Views ✅ (v0.5)
+
+A `view` describes a screen, SwiftUI-style. ELO UI draws it and sends interactions back.
+
+```elo
+view Bedroom
+    state acOn = true          // screen state (a variable the whole program can use)
+    state temp = 23
+
+    VStack(spacing: 16)
+        Toggle("Air conditioner", value: $acOn)     // $ = two-way binding
+        if acOn                                       // if / for build the tree
+            Slider("Temperature", value: $temp, min: 16, max: 30, unit: "°C")
+        Button("Sleep mode", style: .primary)        // a Button's block is its action
+            acOn = true
+            temp = 22
+```
+
+Open it with `elo-ui --app file.elo`. The view is re-evaluated after every change, so the screen
+always reflects the state; `when` reacts to changes made from the screen too.
+
+| Component | Arguments |
+|---|---|
+| `VStack`, `HStack` | `spacing:` + children |
+| `Text` | text, `style: .title / .headline / .caption` |
+| `Section`, `Divider`, `Spacer` | title / — / `height:` |
+| `Toggle`, `Checkbox` | label, `value: $bool` |
+| `Slider` | label, `value: $num`, `min:`, `max:`, `unit:` |
+| `Stepper` | label, `value: $num` |
+| `Segmented` | list of options, `value: $index` |
+| `Button` | label, `style: .primary / .secondary / .destructive / .glass / .plain`, action block |
+| `Spinner`, `Progress` | — / a number 0…1 (or nothing: indeterminate) |
+
+The checker validates views: unknown components, undefined or constant bindings, conditions.
+## 12. Errors for humans and AIs ✅
 
 ```
 error: rooms.elo:12: 'x' is a 'let' field of Device
@@ -183,7 +217,7 @@ fix its own code. Unknown names suggest the closest match (`prnt` → did you me
 |---|---|---|
 | ~~v0.3~~ ✅ | Static type checker (annotations enforced, inference) | Catch errors before running; needed for speed |
 | ~~v0.4~~ ✅ | Bytecode VM with superinstructions — the whole language | Up to 12× faster |
-| **v0.5** | `view` / `state` / `on change` — ELO UI declarative syntax | SwiftUI-style apps, compiled to the ELO UI renderer |
+| ~~v0.5~~ ✅ | `view` / `state` / bindings — ELO UI declarative syntax | SwiftUI-style apps running in ELO UI |
 | **v0.6** | Modules and packages (`use casa`, `use ui`) | Real projects and the Elo OS standard library |
 | **v0.7** | `async` / `await`, tasks | Network, devices, AI calls without blocking |
 | **v0.8** | Native compiler (Cranelift for dev, LLVM for release) | C/Rust-level speed, small binaries, no VM on device |

@@ -1,16 +1,9 @@
-mod ast;
-mod check;
-mod error;
-mod interp;
-mod lexer;
-mod parser;
-mod vm;
+use elo::error::EloError;
+use elo::{ast, check, interp, vm};
 
-use error::EloError;
+const VERSION: &str = "0.5.0";
 
-const VERSION: &str = "0.4.0";
-
-const USAGE: &str = "Elo 0.4.0
+const USAGE: &str = "Elo 0.5.0
 
 usage:
   elo run <file.elo> [--fast] [--json] [--no-check] [--vm | --tree] [--engine]
@@ -89,9 +82,7 @@ fn main() {
 }
 
 fn load(file: &str) -> Result<Vec<ast::Stmt>, EloError> {
-    let src = std::fs::read_to_string(file).map_err(|e| EloError::new(0, format!("cannot read file: {e}")))?;
-    let toks = lexer::lex(src.trim_start_matches('\u{feff}'))?;
-    parser::Parser::new(toks).program()
+    elo::load(file)
 }
 
 fn fail(errors: Vec<EloError>, file: &str, json: bool) -> ! {
