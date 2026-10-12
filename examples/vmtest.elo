@@ -1,0 +1,64 @@
+// Conformance test: must print the same on the VM and on the interpreter.
+fn greet(who: Text) -> Text
+    return "Hello, {who}!"
+
+print(greet(who: "Caio"))
+
+fn makeAdder(n: Num) -> Fn
+    let base = n * 2
+    return { x in x + base }
+
+let add10 = makeAdder(5)
+print("closure: {add10(1)} {add10(2)}")
+
+let words = ["ar", "led", "tv", "porta"]
+print(words.map { $0.uppercased() }.joined(", "))
+print(words.filter { $0.count > 2 })
+print("total letters: {words.map { $0.count }.sum()}")
+print("reduce: {[1, 2, 3, 4].reduce(10) { acc, x in acc + x }}")
+print("sorted desc: {[3, 1, 2].sorted { a, b in a > b }}")
+
+var a = [1, 2, 3]
+var b = a
+b.append(4)
+b[0] = 99
+print("value semantics: a={a} b={b}")
+
+var grid = 0
+for i in 0..<5
+    for j in 0...5
+        if j == 3
+            break
+        if (i + j) % 2 == 0
+            continue
+        grid += i * 10 + j
+print("nested loops: {grid}")
+
+var n = 0
+while true
+    n += 1
+    if n >= 7
+        break
+print("while/break: {n}")
+
+for ch in "elo"
+    print("char {ch}")
+
+let maybe = num("x1") ?? -1
+print("coalesce: {maybe} {num("12") ?? 0}")
+print("text ops: {"  Liga O Ar  ".trimmed().lowercased().replacing("ar", "AR").split(" ")}")
+print("logic: {true and not false} {false or (1 < 2)}")
+print("range: {(0..<10).count} {[0, 1, 2][1]} {"abc"[2]}")
+print("math: {round(10 / 3 * 100) / 100} {abs(-4)} {max(3, 9)} {sqrt(16)} {7 % 3}")
+print([1, "two", true, nil, [3]])
+
+fn fact(n: Num) -> Num
+    if n <= 1
+        return 1
+    return n * fact(n - 1)
+
+var facts: [Num] = []
+for i in 1...8
+    facts.append(fact(i))
+print("facts: {facts}")
+print("insert/remove: {words.reversed()}")

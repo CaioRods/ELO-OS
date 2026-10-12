@@ -1,4 +1,4 @@
-# Elo — Language Reference (v0.3)
+# Elo — Language Reference (v0.4)
 
 Elo is the language of Elo OS: readable like Swift, small enough for an AI to write without
 mistakes, with home automation and time built in. Blocks are defined by indentation (4 spaces).
@@ -147,7 +147,23 @@ prove; `elo run` refuses to start a program with errors (`--no-check` skips it).
 Typing is gradual: unannotated values are inferred, unknown ones are `Any`. Swift spellings
 are accepted: `Int`/`Double` → `Num`, `String` → `Text`, `Void` → `Nil`.
 
-## 10. Errors for humans and AIs ✅
+## 10. Engines ✅ (v0.4)
+
+`elo run` compiles the program to **bytecode** and runs it on the Elo VM: variables are
+numbered slots, calls to known functions are direct, ranges are walked lazily. Programs that
+use a feature the VM does not cover yet (structs, enums, maps, `match`, optional chaining,
+timers) run on the tree-walking interpreter automatically — same output, same errors.
+
+| Benchmark (`examples/bench.elo`) | Interpreter | VM |
+|---|---|---|
+| `fib(27)` | 240 ms | 23 ms |
+| loop, 1M iterations | 83 ms | 37 ms |
+| filter + map, 100k items | 77 ms | 21 ms |
+
+Flags: `--vm` (require the VM), `--tree` (force the interpreter), `--engine` (show which ran).
+`examples/vmtest.elo` must print the same on both engines.
+
+## 11. Errors for humans and AIs ✅
 
 ```
 error: rooms.elo:12: 'x' is a 'let' field of Device
@@ -164,7 +180,7 @@ fix its own code. Unknown names suggest the closest match (`prnt` → did you me
 | Version | What | Why |
 |---|---|---|
 | ~~v0.3~~ ✅ | Static type checker (annotations enforced, inference) | Catch errors before running; needed for speed |
-| **v0.4** | Bytecode VM (register-based, compact values) | 10–30× faster than the tree-walking interpreter |
+| ~~v0.4~~ ✅ stage 1 | Bytecode VM — core language (stage 2: structs, enums, maps, match, timers) | Up to 10× faster today |
 | **v0.5** | `view` / `state` / `on change` — ELO UI declarative syntax | SwiftUI-style apps, compiled to the ELO UI renderer |
 | **v0.6** | Modules and packages (`use casa`, `use ui`) | Real projects and the Elo OS standard library |
 | **v0.7** | `async` / `await`, tasks | Network, devices, AI calls without blocking |

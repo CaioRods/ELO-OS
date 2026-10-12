@@ -4,21 +4,25 @@ mod error;
 mod interp;
 mod lexer;
 mod parser;
+mod vm;
 
 use error::EloError;
 
-const VERSION: &str = "0.3.0";
+const VERSION: &str = "0.4.0";
 
-const USAGE: &str = "Elo 0.3.0
+const USAGE: &str = "Elo 0.4.0
 
 usage:
-  elo run <file.elo> [--fast] [--json] [--no-check]
+  elo run <file.elo> [--fast] [--json] [--no-check] [--vm | --tree] [--engine]
   elo check <file.elo> [--json]
   elo version
 
   --fast      don't wait for 'after'/'every' timers (simulated clock)
   --json      print errors as JSON, one per line (for AI tools)
-  --no-check  run without the static checker";
+  --no-check  run without the static checker (uses the interpreter)
+  --vm        require the bytecode VM (error if the program uses a feature it lacks)
+  --tree      always use the tree-walking interpreter
+  --engine    print which engine ran the program";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -34,6 +38,31 @@ fn main() {
                 if !errors.is_empty() {
                     fail(errors, file, json);
                 }
+            }
+            // Fast path: the bytecode VM. Programs using features it does not cover yet run
+            // on the interpreter, with the same results.
+            if !flag("--tree") && !flag("--no-check") {
+                match vm::compile(&prog) {
+                    Ok(p) => {
+                        if flag("--engine") {
+                            eprintln!("engine: vm");
+                        }
+                        if let Err(e) = vm::run(&p) {
+                            fail(vec![e], file, json);
+                        }
+                        return;
+                    }
+                    Err(missing) => {
+                        if flag("--vm") {
+                            fail(vec![EloError::new(0, format!("the VM does not support {missing} yet"))], file, json);
+                        }
+                        if flag("--engine") {
+                            eprintln!("engine: interpreter (VM lacks {missing})");
+                        }
+                    }
+                }
+            } else if flag("--engine") {
+                eprintln!("engine: interpreter");
             }
             if let Err(e) = interp::Interp::new(fast).run(&prog) {
                 fail(vec![e], file, json);
