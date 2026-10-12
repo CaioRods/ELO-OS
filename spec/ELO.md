@@ -150,19 +150,21 @@ are accepted: `Int`/`Double` → `Num`, `String` → `Text`, `Void` → `Nil`.
 ## 10. Engines ✅ (v0.4)
 
 `elo run` compiles the program to **bytecode** and runs it on the Elo VM: variables are
-numbered slots, calls to known functions are direct, ranges are walked lazily. Programs that
-use a feature the VM does not cover yet (structs, enums, maps, `match`, optional chaining,
-timers) run on the tree-walking interpreter automatically — same output, same errors.
+numbered slots, calls to known functions are direct, ranges are walked lazily, and a peephole
+pass fuses common patterns (`n - 1`, `i < 10`, `a + b`) into single superinstructions.
+The VM covers the whole language — structs, enums, maps, `match`, closures, `?.` and the time
+statements (`after`, `every`, `when`). The only thing left to the tree-walking interpreter is a
+function or type declared *inside* another function; `--engine` shows which one ran.
 
 | Benchmark (`examples/bench.elo`) | Interpreter | VM |
 |---|---|---|
-| `fib(27)` | 240 ms | 23 ms |
-| loop, 1M iterations | 83 ms | 37 ms |
-| filter + map, 100k items | 77 ms | 21 ms |
+| `fib(27)` | 247 ms | 21 ms |
+| loop, 1M iterations | 86 ms | 39 ms |
+| filter + map, 100k items | 82 ms | 26 ms |
+| 20k structs into a map | 25 ms | 19 ms |
 
 Flags: `--vm` (require the VM), `--tree` (force the interpreter), `--engine` (show which ran).
-`examples/vmtest.elo` must print the same on both engines.
-
+Every example must print the same on both engines. `ELO_DUMP=1` prints the bytecode.
 ## 11. Errors for humans and AIs ✅
 
 ```
@@ -180,7 +182,7 @@ fix its own code. Unknown names suggest the closest match (`prnt` → did you me
 | Version | What | Why |
 |---|---|---|
 | ~~v0.3~~ ✅ | Static type checker (annotations enforced, inference) | Catch errors before running; needed for speed |
-| ~~v0.4~~ ✅ stage 1 | Bytecode VM — core language (stage 2: structs, enums, maps, match, timers) | Up to 10× faster today |
+| ~~v0.4~~ ✅ | Bytecode VM with superinstructions — the whole language | Up to 12× faster |
 | **v0.5** | `view` / `state` / `on change` — ELO UI declarative syntax | SwiftUI-style apps, compiled to the ELO UI renderer |
 | **v0.6** | Modules and packages (`use casa`, `use ui`) | Real projects and the Elo OS standard library |
 | **v0.7** | `async` / `await`, tasks | Network, devices, AI calls without blocking |

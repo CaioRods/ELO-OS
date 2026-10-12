@@ -19,3 +19,16 @@ for i in 0..<100_000
     items.append(i)
 let evens = items.filter { $0 % 2 == 0 }.map { $0 * 3 }
 print("list 100k = {evens.sum()}   {round(clock() - t)} ms")
+
+struct Sensor
+    let room: Text
+    var temp: Num
+
+t = clock()
+var sensors: [Sensor] = []
+for i in 0..<20_000
+    sensors.append(Sensor(room: "room {i % 10}", temp: 18 + i % 12))
+var byRoom = ["room 0": 0]
+for s in sensors
+    byRoom[s.room] = (byRoom[s.room] ?? 0) + s.temp
+print("structs+map 20k = {byRoom["room 3"]}   {round(clock() - t)} ms")

@@ -47,7 +47,7 @@ fn main() {
                         if flag("--engine") {
                             eprintln!("engine: vm");
                         }
-                        if let Err(e) = vm::run(&p) {
+                        if let Err(e) = vm::run(&p, fast) {
                             fail(vec![e], file, json);
                         }
                         return;
