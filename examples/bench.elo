@@ -1,0 +1,21 @@
+﻿// Benchmarks — run with: elo run examples/bench.elo
+fn fib(n: Num) -> Num
+    if n < 2
+        return n
+    return fib(n - 1) + fib(n - 2)
+
+var t = clock()
+print("fib(27) = {fib(27)}   {round(clock() - t)} ms")
+
+t = clock()
+var total = 0
+for i in 0..<1_000_000
+    total += i % 7
+print("loop 1M = {total}   {round(clock() - t)} ms")
+
+t = clock()
+var items: [Num] = []
+for i in 0..<100_000
+    items.append(i)
+let evens = items.filter { $0 % 2 == 0 }.map { $0 * 3 }
+print("list 100k = {evens.sum()}   {round(clock() - t)} ms")

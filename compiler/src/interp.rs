@@ -10,7 +10,10 @@ use crate::error::EloError;
 
 type R<T> = Result<T, EloError>;
 
-const BUILTINS: [&str; 12] = ["print", "text", "num", "round", "floor", "ceil", "abs", "sqrt", "min", "max", "type", "range"];
+const BUILTINS: [&str; 13] = ["print", "text", "num", "round", "floor", "ceil", "abs", "sqrt", "min", "max", "type", "range", "clock"];
+
+/// Program start, for clock().
+static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 const MAX_DEPTH: usize = 2000;
 
 pub type List = Rc<RefCell<Vec<Value>>>;
@@ -153,7 +156,25 @@ struct Slot {
     mutable: bool,
 }
 
-type Scope = HashMap<String, Slot>;
+/// FNV-1a: much faster than the default hasher for the short names used as variables.
+#[derive(Default)]
+pub struct Fnv(u64);
+
+impl std::hash::Hasher for Fnv {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = if self.0 == 0 { 0xcbf2_9ce4_8422_2325 } else { self.0 };
+        for b in bytes {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        self.0 = h;
+    }
+}
+
+type Scope = HashMap<String, Slot, std::hash::BuildHasherDefault<Fnv>>;
 
 struct Timer {
     due: f64,
@@ -210,7 +231,7 @@ pub struct Interp {
 impl Interp {
     pub fn new(fast: bool) -> Self {
         Interp {
-            globals: HashMap::new(),
+            globals: Scope::default(),
             frames: Vec::new(),
             timers: BinaryHeap::new(),
             seq: 0,
@@ -223,6 +244,7 @@ impl Interp {
     }
 
     pub fn run(&mut self, prog: &[Stmt]) -> R<()> {
+        START.get_or_init(Instant::now);
         self.exec_block(prog)?;
         self.event_loop()
     }
@@ -302,7 +324,14 @@ impl Interp {
     }
 
     fn declare(&mut self, name: &str, val: Value, mutable: bool) {
-        self.scope_mut().insert(name.to_string(), Slot { val, mutable });
+        // Reuse the slot when it exists (loop variables): no allocation per iteration.
+        let scope = self.scope_mut();
+        match scope.get_mut(name) {
+            Some(s) => *s = Slot { val, mutable },
+            None => {
+                scope.insert(name.to_string(), Slot { val, mutable });
+            }
+        }
     }
 
     fn exec(&mut self, s: &Stmt) -> R<Flow> {
@@ -344,14 +373,19 @@ impl Interp {
                 let items: Vec<Value> = match self.eval(iter)? {
                     Value::List(l) => l.borrow().clone(),
                     Value::Range(a, b, inc) => {
+                        // Ranges are walked lazily, without building a list.
                         let end = if inc { b + 1.0 } else { b };
-                        let mut v = Vec::new();
                         let mut x = a;
                         while x < end {
-                            v.push(Value::Num(x));
+                            self.declare(var, Value::Num(x), false);
+                            match self.exec_block(body)? {
+                                Flow::Break => break,
+                                Flow::Return(v) => return Ok(Flow::Return(v)),
+                                _ => {}
+                            }
                             x += 1.0;
                         }
-                        v
+                        return Ok(Flow::Normal);
                     }
                     Value::Text(s) => s.chars().map(|c| Value::text(c.to_string())).collect(),
                     Value::Map(m) => m.borrow().iter().map(|(k, _)| k.clone()).collect(),
@@ -529,7 +563,7 @@ impl Interp {
                 self.watchers[i].last = now;
                 if fire {
                     let body = self.watchers[i].body.clone();
-                    self.frames.push(HashMap::new());
+                    self.frames.push(Scope::default());
                     let r = self.exec_block(&body);
                     self.frames.pop();
                     r?;
@@ -746,6 +780,7 @@ impl Interp {
                     return Err(EloError::new(line, "too much recursion"));
                 }
                 let mut frame: Scope = func.captured.clone().unwrap_or_default();
+                frame.reserve(def.params.len() + 1);
                 // Functions can call themselves and other functions of the enclosing frame.
                 if let Some(outer) = self.frames.last() {
                     for (k, s) in outer {
@@ -977,6 +1012,7 @@ fn builtin(name: &str, args: Vec<Value>, line: usize) -> R<Value> {
         "min" => Ok(Value::Num(num(0)?.min(num(1)?))),
         "max" => Ok(Value::Num(num(0)?.max(num(1)?))),
         "range" => Ok(Value::Range(num(0)?, num(1)?, false)),
+        "clock" => Ok(Value::Num(START.get_or_init(Instant::now).elapsed().as_secs_f64() * 1000.0)),
         _ => unreachable!(),
     }
 }

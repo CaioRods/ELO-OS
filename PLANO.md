@@ -206,7 +206,14 @@ Estratégia em duas trilhas:
 3. Escrever a spec v0.1 e o primeiro "Olá, mundo" em Elo.
 4. Listar os aparelhos da casa (marca do ar, app dos LEDs, Alexa, iPhone/Android).
 
-## 7. Decisões pendentes
+## 7. Hardware de teste
+
+- **MacBook Pro 2019 (Intel + chip T2)** via SSD externo NVMe (USB 3.2/Thunderbolt).
+  Liberar boot externo no Utilitário de Segurança de Inicialização (⌘R), bootar com ⌥.
+  Base do kernel: projeto **t2linux** (teclado, trackpad, Wi-Fi, áudio e Touch Bar do T2).
+- PC Windows atual (Intel UHD 770, 7,7 GB): desenvolvimento e WSL2.
+
+## 8. Decisões pendentes
 - Palavras-chave em inglês ou português?
 - Nome final do OS (Elo OS?).
 - Trilha A primeiro (recomendado) ou direto para o kernel?

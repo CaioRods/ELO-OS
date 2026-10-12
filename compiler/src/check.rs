@@ -9,7 +9,7 @@ use std::rc::Rc;
 use crate::ast::*;
 use crate::error::EloError;
 
-const BUILTINS: [&str; 12] = ["print", "text", "num", "round", "floor", "ceil", "abs", "sqrt", "min", "max", "type", "range"];
+const BUILTINS: [&str; 13] = ["print", "text", "num", "round", "floor", "ceil", "abs", "sqrt", "min", "max", "type", "range", "clock"];
 
 #[derive(Clone)]
 struct Var {
