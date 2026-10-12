@@ -22,8 +22,9 @@ pub struct Token {
 pub const LBRACE_LIT: char = '\u{E000}';
 pub const RBRACE_LIT: char = '\u{E001}';
 
-const SYMS2: [&str; 5] = ["==", "!=", "<=", ">=", "->"];
-const SYMS1: [&str; 15] = ["+", "-", "*", "/", "%", "=", "(", ")", ",", ":", ".", "<", ">", "!", "$"];
+const SYMS3: [&str; 2] = ["..<", "..."];
+const SYMS2: [&str; 11] = ["==", "!=", "<=", ">=", "->", "??", "?.", "+=", "-=", "*=", "/="];
+const SYMS1: [&str; 20] = ["+", "-", "*", "/", "%", "=", "(", ")", ",", ":", ".", "<", ">", "!", "$", "[", "]", "{", "}", "?"];
 
 /// Indentation-based lexer: blocks are opened by Indent and closed by Dedent.
 pub fn lex(src: &str) -> Result<Vec<Token>, EloError> {
@@ -105,11 +106,39 @@ pub fn lex_line(s: &str, line: usize, out: &mut Vec<Token>) -> Result<(), EloErr
         if c == '"' {
             i += 1;
             let mut s = String::new();
+            // Inside `{...}` interpolation the text is kept raw (it is lexed again later),
+            // so it may contain closures `{ $0 }` and quoted strings `rooms["a"]`.
+            let (mut depth, mut inner) = (0usize, false);
             loop {
+                if depth > 0 {
+                    let Some(&ch) = cs.get(i) else {
+                        return Err(EloError::new(line, "missing '}' in text"));
+                    };
+                    i += 1;
+                    s.push(ch);
+                    match ch {
+                        '\\' => {
+                            if let Some(&n) = cs.get(i) {
+                                s.push(n);
+                                i += 1;
+                            }
+                        }
+                        '"' => inner = !inner,
+                        '{' if !inner => depth += 1,
+                        '}' if !inner => depth -= 1,
+                        _ => {}
+                    }
+                    continue;
+                }
                 match cs.get(i) {
                     None => {
                         return Err(EloError::new(line, "unterminated text")
                             .hint("close the text with \""))
+                    }
+                    Some('{') => {
+                        depth = 1;
+                        s.push('{');
+                        i += 1;
                     }
                     Some('"') => {
                         i += 1;
@@ -134,6 +163,12 @@ pub fn lex_line(s: &str, line: usize, out: &mut Vec<Token>) -> Result<(), EloErr
                 }
             }
             out.push(Token { tok: Tok::Str(s), line });
+            continue;
+        }
+        let three: String = cs[i..(i + 3).min(cs.len())].iter().collect();
+        if let Some(sym) = SYMS3.iter().find(|s| **s == three) {
+            out.push(Token { tok: Tok::Sym(sym), line });
+            i += 3;
             continue;
         }
         let two: String = cs[i..(i + 2).min(cs.len())].iter().collect();

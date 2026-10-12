@@ -3,13 +3,19 @@
 Linguagem **Elo** e base do **Elo OS** (sistema focado em conexão, rodando sobre Linux).
 Plano completo em [PLANO.md](PLANO.md).
 
-## Estado atual — v0.1 (interpretador)
+## Linguagem Elo — v0.2
+
+Referência completa: [spec/ELO.md](spec/ELO.md) · tour: `examples/tour.elo`
+
+## Recursos (interpretador)
 
 - Variáveis (`let` constante, `var` mutável), funções `fn`, `if/else`, `while`, `return`
 - Texto com interpolação: `"Olá, {nome}!"`
 - Agendamento nativo: `after 3 min`, `every 10 sec times 3`
 - Reação a mudanças: `when temperatura > 28`
 - Erros com dica e saída `--json` para IA
+- Structs com métodos e semântica de valor, enums + `match`, listas, mapas, faixas, `for in`
+- Closures (`{ x in x * 2 }`, `$0`, closure no fim da chamada), opcionais (`?.`, `??`)
 
 ```
 cd compiler

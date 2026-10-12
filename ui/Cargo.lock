@@ -418,6 +418,7 @@ dependencies = [
  "pollster",
  "skrifa",
  "vello",
+ "windows-sys 0.59.0",
  "winit",
 ]
 

@@ -74,6 +74,7 @@ pub enum IconKind {
     Photos,
     Studio,
     Pixel,
+    Browser,
 }
 
 #[derive(Clone, Copy)]
@@ -113,6 +114,8 @@ pub enum Node {
     /// Quick-toggle tile (Control Center): label, detail line, on/off.
     Tile { id: &'static str, label: String, detail: String, on: bool, color: Color },
     Divider,
+    /// Empty area of a fixed height (e.g. where a hosted native app sits).
+    Space(f64),
     Glass { id: &'static str, pad: f64, radius: f64, width: Option<f64>, child: Box<Node> },
 }
 
@@ -294,6 +297,21 @@ fn icon_art(cx: &mut Ctx, kind: IconKind, r: Rect, tf: Affine) {
             play.close_path();
             fill(cx, rgb(94, 92, 230), play);
         }
+        IconKind::Browser => {
+            // Globe: outline, equator, two meridians.
+            let st = Stroke::new(s * 0.045);
+            let rr = s * 0.28;
+            cx.scene.stroke(&st, tf, white(0.97), None, &Circle::new(c, rr));
+            cx.scene.stroke(&st, tf, white(0.97), None, &Ellipse::new(c, (rr * 0.45, rr), 0.0));
+            let mut eq = BezPath::new();
+            eq.move_to((c.x - rr, c.y));
+            eq.line_to((c.x + rr, c.y));
+            eq.move_to((c.x - rr * 0.86, c.y - rr * 0.5));
+            eq.line_to((c.x + rr * 0.86, c.y - rr * 0.5));
+            eq.move_to((c.x - rr * 0.86, c.y + rr * 0.5));
+            eq.line_to((c.x + rr * 0.86, c.y + rr * 0.5));
+            cx.scene.stroke(&st, tf, white(0.97), None, &eq);
+        }
         IconKind::Pixel => {
             for (i, col) in [rgb(255, 80, 120), rgb(255, 200, 60), rgb(60, 170, 255)].iter().enumerate() {
                 let a = -PI / 2.0 + i as f64 * TAU / 3.0;
@@ -311,6 +329,7 @@ fn icon_bg(kind: IconKind) -> (Color, Color) {
         IconKind::Photos => (rgb(255, 255, 255), rgb(236, 236, 242)),
         IconKind::Studio => (rgb(160, 150, 255), rgb(88, 70, 220)),
         IconKind::Pixel => (rgb(255, 255, 255), rgb(232, 234, 242)),
+        IconKind::Browser => (rgb(120, 200, 255), rgb(20, 110, 230)),
     }
 }
 
@@ -367,6 +386,7 @@ impl Node {
             Node::Icon { .. } => ICON,
             Node::Tile { .. } => 64.0,
             Node::Divider => 1.0,
+            Node::Space(h) => *h,
             Node::Glass { pad, child, .. } => child.height(w - 2.0 * pad) + 2.0 * pad,
         }
     }
@@ -391,6 +411,7 @@ impl Node {
             }
             Node::Text(t, size, weight, color) => cx.fonts.draw(cx.scene, t, *size, *weight, x, y, *color),
             Node::Section(t) => cx.fonts.draw(cx.scene, t, 12.0, Weight::Semibold, x, y, ink(0.45)),
+            Node::Space(_) => {}
             Node::Divider => {
                 cx.scene.fill(Fill::NonZero, Affine::IDENTITY, ink(0.10), None, &Rect::new(x, y, x + w, y + 1.0));
             }

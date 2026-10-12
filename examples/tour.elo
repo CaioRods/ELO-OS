@@ -1,0 +1,112 @@
+// Elo language tour — v0.2
+
+// ── Structs: fields, defaults, methods, value semantics ──────────────
+struct Device
+    let name: Text
+    let room: Text
+    var on: Bool = false
+    var level: Num = 0
+
+    fn describe() -> Text
+        let state = if_on(self.on)
+        return "{self.name} ({self.room}) is {state}"
+
+    fn turn(on: Bool)
+        self.on = on
+
+fn if_on(on: Bool) -> Text
+    if on
+        return "on"
+    return "off"
+
+var lamp = Device(name: "LED strip", room: "Bedroom")
+lamp.turn(on: true)
+lamp.level = 80
+print(lamp.describe())
+print(lamp)
+
+var copy = lamp
+copy.level = 10
+print("original keeps {lamp.level}, copy has {copy.level}")
+
+// ── Enums and match ──────────────────────────────────────────────────
+enum Mode
+    case cool, heat, fan, auto
+
+fn advice(mode: Mode, temp: Num) -> Text
+    match mode
+        case .cool
+            return "cooling to {temp}°C"
+        case .heat
+            return "heating to {temp}°C"
+        else
+            return "just moving air"
+
+print(advice(mode: .cool, temp: 23))
+print(advice(mode: Mode.heat, temp: 26))
+print(advice(mode: .fan, temp: 0))
+
+fn feel(temp: Num) -> Text
+    match temp
+        case 0..<18
+            return "cold"
+        case 18...25
+            return "comfortable"
+        else
+            return "hot"
+
+print("21°C feels {feel(21)}, 31°C feels {feel(31)}")
+
+// ── Lists, maps, ranges, loops ───────────────────────────────────────
+var temps = [22, 27, 19, 30, 24]
+temps.append(26)
+print("temps: {temps}  count: {temps.count}")
+print("hot rooms: {temps.filter { $0 > 25 }}")
+print("in fahrenheit: {temps.map { c in c * 9 / 5 + 32 }}")
+print("average: {round(temps.sum() / temps.count)}")
+print("sorted: {temps.sorted()}  max first: {temps.sorted { a, b in a > b }}")
+
+var rooms = ["Bedroom": 23, "Living": 25]
+rooms["Kitchen"] = 27
+rooms["Bedroom"] += 1
+for room in rooms
+    print("  {room}: {rooms[room]}°C")
+print("garage: {rooms["Garage"] ?? "no sensor"}")
+
+var total = 0
+for i in 1...10
+    if i % 2 == 0
+        continue
+    total += i
+print("sum of odd numbers 1...10 = {total}")
+
+// ── Closures and higher-order functions ──────────────────────────────
+fn makeCounter(start: Num) -> Fn
+    var n = start
+    return { step in n + step }
+
+let addTen = makeCounter(10)
+print("closure: {addTen(5)}")
+let names = ["ar", "led", "tv"].map { $0.uppercased() }.joined(", ")
+print("devices: {names}")
+
+// ── Optionals ────────────────────────────────────────────────────────
+let maybe = nil
+print("optional chain: {maybe?.name ?? "nothing here"}")
+print("parsed: {num("42") ?? 0}, invalid: {num("abc") ?? -1}")
+
+// ── Text ─────────────────────────────────────────────────────────────
+let cmd = "  liga o ar daqui 25 min  ".trimmed()
+print("words: {cmd.split(" ")}  starts with liga: {cmd.hasPrefix("liga")}")
+
+// ── Time: after / every / when ───────────────────────────────────────
+var temperature = 29
+when temperature > 28
+    print("too hot ({temperature}°C) → casa.bedroom.ac.on(temp: 23)")
+
+after 3 min
+    print("LED blue, AC at 24")
+
+every 10 min times 2
+    temperature -= 2
+    print("sensor: {temperature}°C")

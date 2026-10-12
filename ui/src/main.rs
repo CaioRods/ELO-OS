@@ -6,6 +6,7 @@
 //!   glass.wgsl combines them: blur + refraction + specular per glass panel, 2x → 1x downsample.
 
 mod compositor;
+mod host;
 mod text;
 mod view;
 mod wallpaper;
@@ -44,6 +45,11 @@ const CARD_W: f64 = 400.0;
 const KIT_W: f64 = 760.0;
 const GAP: f64 = 40.0;
 const CC_W: f64 = 340.0;
+const CHROME_W: f64 = 1100.0;
+const CHROME_H: f64 = 600.0;
+/// Title row + paddings of a hosted-app window, around the native content.
+const HOST_PAD: f64 = 8.0;
+const HOST_TITLE: f64 = 13.0 * 1.35 + 6.0;
 
 /// App state — what `state` declares in Elo:
 ///   state acOn = false, state temp = 24, state led = blue
@@ -191,6 +197,7 @@ fn dock() -> Node {
         width: None,
         child: Box::new(Node::Row(12.0, vec![
             icon("home", IconKind::Home),
+            icon("browser", IconKind::Browser),
             icon("files", IconKind::Files),
             icon("photos", IconKind::Photos),
             icon("studio", IconKind::Studio),
@@ -388,6 +395,10 @@ struct App {
     kit_rect: Rect,
     loader_t: f64,
     /// Control Center: open?, where it was drawn, its own settings.
+    /// Natively hosted Chrome (see host.rs), its owner window and where it goes.
+    chrome: Option<host::HostedApp>,
+    owner: windows_sys::Win32::Foundation::HWND,
+    chrome_slot: Option<Rect>,
     cc_open: bool,
     cc_rect: Rect,
     focus: bool,
@@ -473,6 +484,12 @@ impl App {
                     1 => win.maximized = !win.maximized,
                     _ => win.phase = Phase::Closing(Instant::now(), false),
                 }
+                if id == "chrome" && action == 2 {
+                    if let Some(app) = &mut self.chrome {
+                        app.close();
+                    }
+                    self.chrome = None;
+                }
             }
         }
     }
@@ -500,6 +517,15 @@ impl App {
                     }
                     "cc" => self.cc_open = !self.cc_open,
                     "home" => self.reopen("card"),
+                    "browser" => {
+                        if !self.chrome.as_mut().is_some_and(|c| c.alive()) {
+                            match host::HostedApp::launch_chrome("https://www.google.com") {
+                                Ok(app) => self.chrome = Some(app),
+                                Err(e) => self.state.command(format!("→ could not open Chrome: {e}")),
+                            }
+                        }
+                        self.reopen("chrome");
+                    }
                     "pixel" | "files" | "photos" | "studio" => self.reopen("kit"),
                     other => self.state.command(format!("→ tapped {other}")),
                 }
@@ -580,15 +606,36 @@ impl App {
         let area = h - dh - 30.0 - top;
         let mut kit_rect = Rect::ZERO;
         // Maximized windows are drawn last, on top.
-        let mut order = ["card", "kit"];
+        let mut order = ["card", "kit", "chrome"];
+        let mut chrome_slot = None;
         order.sort_by_key(|id| self.wins[id].maximized);
         for id in order {
             let win = self.wins[id];
             let Some(morph) = win.morph(now) else { continue };
-            let (base_w, base_x) = if id == "card" { (CARD_W, x0) } else { (KIT_W, x0 + CARD_W + GAP) };
+            let (base_w, base_x) = match id {
+                "card" => (CARD_W, x0),
+                "kit" => (KIT_W, x0 + CARD_W + GAP),
+                _ => (CHROME_W, (w - CHROME_W) / 2.0),
+            };
             let (m, _) = cx.anim.spring_with(&format!("max:{id}"), win.maximized as u8 as f64, 170.0, 0.72);
             let ww = base_w + (w - 80.0 - base_w) * m;
-            let node = if id == "card" { self.state.body(ww) } else { self.kit.body(self.loader_t, ww) };
+            let node = match id {
+                "card" => self.state.body(ww),
+                "kit" => self.kit.body(self.loader_t, ww),
+                _ => {
+                    let content_h = lerp(CHROME_H.min(area - 2.0 * HOST_PAD - HOST_TITLE), area - 2.0 * HOST_PAD - HOST_TITLE, m);
+                    Node::Glass {
+                        id: "chrome",
+                        pad: HOST_PAD,
+                        radius: 22.0,
+                        width: Some(ww),
+                        child: Box::new(Node::Col(6.0, vec![
+                            Node::Text("   Google Chrome  ·  running on Elo".into(), 13.0, Weight::Semibold, ink(0.7)),
+                            Node::Space(content_h),
+                        ])),
+                    }
+                }
+            };
             let nh = node.height(ww);
             let o = self.offsets.get(id).copied().unwrap_or_default();
             let (nx, ny) = (base_x + o.x, top + ((area - nh) / 2.0).max(0.0) + o.y);
@@ -596,6 +643,9 @@ impl App {
             let rect = Rect::new(px, py, px + ww, py + nh);
             if id == "kit" {
                 kit_rect = rect;
+            }
+            if id == "chrome" && win.phase == Phase::Open {
+                chrome_slot = Some(Rect::new(rect.x0 + HOST_PAD, rect.y0 + HOST_PAD + HOST_TITLE, rect.x1 - HOST_PAD, rect.y1 - HOST_PAD));
             }
             draw_window(&mut cx, &node, rect, &morph, id);
         }
@@ -651,6 +701,7 @@ impl App {
         }
         self.cc_rect = cc_rect;
         self.hits = cx.hits;
+        self.chrome_slot = chrome_slot;
         self.kit_rect = kit_rect;
         // Base panels first, overlay glass (lifted knobs) last.
         let mut panels: Vec<GlassPanel> = cx
@@ -685,7 +736,28 @@ impl App {
         gpu.window.pre_present_notify();
         dev.queue.present(frame);
 
-        if self.anim.busy {
+        // Keep the hosted Chrome glued to its Elo window (shown only when fully open).
+        let mut waiting = false;
+        if let Some(app) = &mut self.chrome {
+            if !app.alive() {
+                self.chrome = None;
+                if let Some(win) = self.wins.get_mut("chrome") {
+                    win.phase = Phase::Hidden;
+                }
+            } else {
+                app.poll(self.owner);
+                waiting = !app.ready();
+                match self.chrome_slot {
+                    Some(slot) => {
+                        app.place(self.owner, slot.scale_from_origin(scale));
+                        app.show(true);
+                    }
+                    None => app.show(false),
+                }
+            }
+        }
+
+        if self.anim.busy || waiting {
             gpu.window.request_redraw();
         }
 
@@ -740,6 +812,11 @@ impl ApplicationHandler for App {
             .with_maximized(true)
             .with_min_inner_size(LogicalSize::new(1280.0, 760.0));
         let window = Arc::new(el.create_window(attrs).expect("window"));
+        if let Ok(handle) = winit::raw_window_handle::HasWindowHandle::window_handle(window.as_ref()) {
+            if let winit::raw_window_handle::RawWindowHandle::Win32(h) = handle.as_raw() {
+                self.owner = h.hwnd.get() as windows_sys::Win32::Foundation::HWND;
+            }
+        }
         let size = window.inner_size();
         let surface = pollster::block_on(self.ctx.create_surface(
             window.clone(),
@@ -756,6 +833,10 @@ impl ApplicationHandler for App {
         })
         .expect("renderer");
         let compositor = Compositor::new(&dev.device, surface.format);
+        if std::env::args().any(|a| a == "--open-chrome") {
+            self.chrome = host::HostedApp::launch_chrome("https://www.google.com").ok();
+            self.reopen("chrome");
+        }
         window.request_redraw();
         self.gpu = Some(Gpu { window, surface, renderer, compositor });
     }
@@ -769,6 +850,7 @@ impl ApplicationHandler for App {
                 self.ctx.resize_surface(&mut gpu.surface, s.width, s.height);
                 window.request_redraw();
             }
+            WindowEvent::Moved(_) => window.request_redraw(),
             WindowEvent::CursorMoved { position, .. } => {
                 let s = window.scale_factor();
                 self.mouse = Point::new(position.x / s, position.y / s);
@@ -839,10 +921,17 @@ fn main() {
         pressed: None,
         dragging: None,
         offsets: HashMap::new(),
-        wins: HashMap::from([("card", Win::default()), ("kit", Win::default())]),
+        wins: HashMap::from([
+            ("card", Win::default()),
+            ("kit", Win::default()),
+            ("chrome", Win { phase: Phase::Hidden, maximized: false }),
+        ]),
         perf: (0.0, 0, now),
         kit_rect: Rect::ZERO,
         loader_t: 0.0,
+        chrome: None,
+        owner: std::ptr::null_mut(),
+        chrome_slot: None,
         cc_open: false,
         cc_rect: Rect::ZERO,
         focus: false,
