@@ -110,6 +110,8 @@ pub enum Node {
     Bar { progress: Option<f64> },
     Dots,
     Icon { id: &'static str, kind: IconKind },
+    /// Quick-toggle tile (Control Center): label, detail line, on/off.
+    Tile { id: &'static str, label: String, detail: String, on: bool, color: Color },
     Divider,
     Glass { id: &'static str, pad: f64, radius: f64, width: Option<f64>, child: Box<Node> },
 }
@@ -363,6 +365,7 @@ impl Node {
             Node::Chips { .. } => 34.0,
             Node::Spinner | Node::Ring { .. } | Node::Bar { .. } | Node::Dots => 40.0,
             Node::Icon { .. } => ICON,
+            Node::Tile { .. } => 64.0,
             Node::Divider => 1.0,
             Node::Glass { pad, child, .. } => child.height(w - 2.0 * pad) + 2.0 * pad,
         }
@@ -641,6 +644,26 @@ impl Node {
                 }
                 cx.anim.busy |= cx.live;
             }
+            Node::Tile { id, label, detail, on, color } => {
+                let r = Rect::new(x, y, x + w, y + 64.0);
+                let down = cx.pressed == Some(id) && r.contains(cx.mouse);
+                let tf = press_tf(cx, id, r, down);
+                let (t, _) = cx.anim.spring_with(&format!("tile:{id}"), *on as u8 as f64, 300.0, 0.8);
+                let t = t.clamp(0.0, 1.0);
+                let rr = r.to_rounded_rect(18.0);
+                let off = Gradient::new_linear((0.0, r.y0), (0.0, r.y1)).with_stops([ink(0.08), ink(0.05)]);
+                cx.scene.fill(Fill::NonZero, tf, &off, None, &rr);
+                if t > 0.01 {
+                    cx.scene.fill(Fill::NonZero, tf, &sheen(color.with_alpha(t as f32), r.y0, r.y1, 0.2), None, &rr);
+                }
+                let dot = Point::new(r.x0 + 22.0, r.center().y);
+                cx.scene.fill(Fill::NonZero, tf, mix(ink(0.15), white(0.95), t), None, &Circle::new(dot, 9.0));
+                cx.scene.fill(Fill::NonZero, tf, mix(white(0.9), *color, t), None, &Circle::new(dot, 4.0));
+                let fg = mix(ink(0.9), white(1.0), t);
+                cx.fonts.draw_tf(cx.scene, label, 14.0, Weight::Semibold, tf, r.x0 + 40.0, r.y0 + 13.0, fg);
+                cx.fonts.draw_tf(cx.scene, detail, 12.0, Weight::Regular, tf, r.x0 + 40.0, r.y0 + 33.0, fg.with_alpha(fg.components[3] * 0.75));
+                cx.hits.push((r, Hit::Toggle(id)));
+            }
             Node::Icon { id, kind } => {
                 let r = Rect::new(x, y, x + ICON, y + ICON);
                 let hover = r.contains(cx.mouse);
@@ -845,6 +868,7 @@ pub fn menu_bar(cx: &mut Ctx, w: f64, app: &str, clock: &str) {
     cx.fonts.draw(cx.scene, clock, 14.0, Weight::Semibold, rx, cy - 9.5, ink(0.9));
     rx -= 26.0;
     control_icon(cx, Point::new(rx, cy), ink(0.85));
+    cx.hits.push((Rect::new(rx - 13.0, bar.y0, rx + 13.0, bar.y1), Hit::Button("cc")));
     rx -= 30.0;
     sound_icon(cx, Point::new(rx, cy), ink(0.85));
     rx -= 30.0;

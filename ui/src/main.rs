@@ -29,7 +29,7 @@ use winit::window::{Window, WindowId};
 use compositor::{Compositor, SUPERSAMPLE};
 use text::{Fonts, Weight};
 use vello::peniko::{Fill, Mix};
-use view::{Anim, BLUE, Busy, Ctx, GlassPanel, Hit, IconKind, MENU_H, Node, RED, Style, bubble_pop, bubble_rim, ink, menu_bar, rgb, window_controls};
+use view::{Anim, BLUE, Busy, Ctx, GlassPanel, Hit, IconKind, MENU_H, Node, RED, Style, TEAL, bubble_pop, bubble_rim, ink, menu_bar, rgb, window_controls};
 
 const LEDS: [(&str, Color); 6] = [
     ("blue", rgb(10, 132, 255)),
@@ -43,6 +43,7 @@ const LEDS: [(&str, Color); 6] = [
 const CARD_W: f64 = 400.0;
 const KIT_W: f64 = 760.0;
 const GAP: f64 = 40.0;
+const CC_W: f64 = 340.0;
 
 /// App state — what `state` declares in Elo:
 ///   state acOn = false, state temp = 24, state led = blue
@@ -386,6 +387,11 @@ struct App {
     /// Where the Kit was last drawn, and the clock its loaders run on.
     kit_rect: Rect,
     loader_t: f64,
+    /// Control Center: open?, where it was drawn, its own settings.
+    cc_open: bool,
+    cc_rect: Rect,
+    focus: bool,
+    brightness: f64,
     /// Next time the menu-bar clock needs a redraw.
     next_tick: Instant,
     grab: Vec2,
@@ -409,6 +415,7 @@ impl App {
                         self.state.ac_cmd();
                     }
                     "vol" => self.kit.volume = v,
+                    "bright" => self.brightness = v,
                     _ => {}
                 }
             }
@@ -428,6 +435,11 @@ impl App {
                 }
                 "wifi" => self.kit.wifi = !self.kit.wifi,
                 "bt" => self.kit.bt = !self.kit.bt,
+                "focus" => self.focus = !self.focus,
+                "led" => {
+                    self.state.led = (self.state.led + 1) % LEDS.len();
+                    self.state.led_cmd();
+                }
                 _ => {}
             },
             Hit::Swatch(i) => {
@@ -486,6 +498,7 @@ impl App {
                         self.kit.sync = Busy::Loading;
                         self.kit.sync_at = Instant::now();
                     }
+                    "cc" => self.cc_open = !self.cc_open,
                     "home" => self.reopen("card"),
                     "pixel" | "files" | "photos" | "studio" => self.reopen("kit"),
                     other => self.state.command(format!("→ tapped {other}")),
@@ -587,6 +600,56 @@ impl App {
             draw_window(&mut cx, &node, rect, &morph, id);
         }
         dock.draw(&mut cx, (w - dw) / 2.0, h - dh - 16.0, dw);
+
+        // Control Center: drips out of the menu bar (the two glasses merge), then settles.
+        let (e, _) = cx.anim.spring_with("cc", self.cc_open as u8 as f64, 260.0, 0.7);
+        let mut cc_rect = Rect::ZERO;
+        if e > 0.01 {
+            let ac = if self.state.ac_on { format!("On · {:.0}°C", self.state.temp) } else { "Off".into() };
+            let tile = |id, label: &str, detail: String, on, color| Node::Tile { id, label: label.into(), detail, on, color };
+            let node = Node::Glass {
+                id: "ccpanel",
+                pad: 18.0,
+                radius: 26.0,
+                width: Some(CC_W),
+                child: Box::new(Node::Col(14.0, vec![
+                    Node::Text("Control Center".into(), 17.0, Weight::Bold, ink(0.92)),
+                    Node::Row(10.0, vec![
+                        tile("wifi", "Wi-Fi", if self.kit.wifi { "Elo-Home".into() } else { "Off".into() }, self.kit.wifi, BLUE),
+                        tile("bt", "Bluetooth", if self.kit.bt { "On".into() } else { "Off".into() }, self.kit.bt, BLUE),
+                    ]),
+                    Node::Row(10.0, vec![
+                        tile("focus", "Focus", if self.focus { "Do not disturb".into() } else { "Off".into() }, self.focus, rgb(94, 92, 230)),
+                        tile("ac", "Air", ac, self.state.ac_on, TEAL),
+                    ]),
+                    Node::Slider { id: "bright", label: "Display".into(), value: self.brightness, min: 0.0, max: 100.0, enabled: true, unit: "%" },
+                    Node::Slider { id: "vol", label: "Sound".into(), value: self.kit.volume, min: 0.0, max: 100.0, enabled: true, unit: "%" },
+                    Node::Row(10.0, vec![
+                        tile("led", "Bedroom LED", LEDS[self.state.led].0.into(), true, LEDS[self.state.led].1),
+                    ]),
+                ])),
+            };
+            let ph = node.height(CC_W);
+            let full = Rect::new(w - 12.0 - CC_W, 6.0 + MENU_H + 10.0, w - 12.0, 6.0 + MENU_H + 10.0 + ph);
+            let (g0, h0) = (cx.glass.len(), cx.hits.len());
+            cx.scene.push_layer(Fill::NonZero, Mix::Normal, smooth((e - 0.35) / 0.65) as f32, Affine::IDENTITY, &full.inflate(40.0, 40.0));
+            node.draw(&mut cx, full.x0, full.y0, CC_W);
+            cx.scene.pop_layer();
+            // The glass starts as a small drop under the icon and grows into the panel.
+            let k = e.clamp(0.0, 1.05);
+            let start = Rect::new(full.x1 - 120.0, full.y0 - 4.0, full.x1 - 70.0, full.y0 + 26.0);
+            let g = &mut cx.glass[g0];
+            g.rect = Rect::new(lerp(start.x0, full.x0, k), lerp(start.y0, full.y0, k), lerp(start.x1, full.x1, k), lerp(start.y1, full.y1, k));
+            g.radius = lerp(15.0, 26.0, k.min(1.0));
+            if e < 0.95 {
+                cx.glass.truncate(g0 + 1);
+                cx.hits.truncate(h0);
+            }
+            if self.cc_open {
+                cc_rect = full;
+            }
+        }
+        self.cc_rect = cc_rect;
         self.hits = cx.hits;
         self.kit_rect = kit_rect;
         // Base panels first, overlay glass (lifted knobs) last.
@@ -717,6 +780,11 @@ impl ApplicationHandler for App {
             WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => {
                 match state {
                     ElementState::Pressed => {
+                        // A click outside the Control Center closes it.
+                        let on_cc_button = matches!(self.hit_at(self.mouse), Some(Hit::Button("cc")));
+                        if self.cc_open && !self.cc_rect.contains(self.mouse) && !on_cc_button {
+                            self.cc_open = false;
+                        }
                         if let Some(h) = self.hit_at(self.mouse) {
                             self.press(h);
                         }
@@ -775,6 +843,10 @@ fn main() {
         perf: (0.0, 0, now),
         kit_rect: Rect::ZERO,
         loader_t: 0.0,
+        cc_open: false,
+        cc_rect: Rect::ZERO,
+        focus: false,
+        brightness: 70.0,
         next_tick: now,
         grab: Vec2::ZERO,
         start: now,
