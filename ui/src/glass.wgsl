@@ -1,5 +1,5 @@
 // ELO UI — Liquid Glass compositor.
-// Inputs: wallpaper (3x), wallpaper at 1/2 res (blur source), UI layer (3x).
+// Inputs: wallpaper (2x), wallpaper at 1/4 res (blur source), UI layer (2x).
 //
 // Glass shapes are not drawn one by one: all panels of a group form a single distance
 // field joined with a smooth union, so when two pieces of glass get close they stretch
@@ -116,13 +116,9 @@ fn overlay_tint(p: vec2<f32>) -> vec4<f32> {
     return acc / max(wsum, 1e-4);
 }
 
-// 3x3 box filter of a supersampled layer: four bilinear taps cover the block.
+// 2x supersampled layer: one bilinear tap at the pixel center averages its 2x2 block.
 fn ss(tex: texture_2d<f32>, uv: vec2<f32>) -> vec4<f32> {
-    let o = 0.33 / u.size;
-    return (textureSampleLevel(tex, samp, uv + vec2<f32>(-o.x, -o.y), 0.0)
-          + textureSampleLevel(tex, samp, uv + vec2<f32>(o.x, -o.y), 0.0)
-          + textureSampleLevel(tex, samp, uv + vec2<f32>(-o.x, o.y), 0.0)
-          + textureSampleLevel(tex, samp, uv + vec2<f32>(o.x, o.y), 0.0)) * 0.25;
+    return textureSampleLevel(tex, samp, uv, 0.0);
 }
 
 fn sharp(uv: vec2<f32>) -> vec3<f32> {
@@ -131,13 +127,13 @@ fn sharp(uv: vec2<f32>) -> vec3<f32> {
 
 fn blurred(uv: vec2<f32>, radius: f32) -> vec3<f32> {
     let px = radius / u.size;
-    var acc = textureSampleLevel(blur_tex, samp, uv, 0.0).rgb * 2.0;
-    for (var k = 0; k < 12; k++) {
-        let a = f32(k) * 0.5236;
-        let r = select(1.0, 0.5, (k & 1) == 1);
-        acc += textureSampleLevel(blur_tex, samp, uv + vec2<f32>(cos(a), sin(a)) * px * r, 0.0).rgb;
-    }
-    return acc / 14.0;
+    // Quarter-res source + bilinear already blurs; 5 taps smooth the rest.
+    var acc = textureSampleLevel(blur_tex, samp, uv, 0.0).rgb;
+    acc += textureSampleLevel(blur_tex, samp, uv + vec2<f32>(px.x, 0.0), 0.0).rgb;
+    acc += textureSampleLevel(blur_tex, samp, uv - vec2<f32>(px.x, 0.0), 0.0).rgb;
+    acc += textureSampleLevel(blur_tex, samp, uv + vec2<f32>(0.0, px.y), 0.0).rgb;
+    acc += textureSampleLevel(blur_tex, samp, uv - vec2<f32>(0.0, px.y), 0.0).rgb;
+    return acc / 5.0;
 }
 
 fn vivid(c: vec3<f32>, s: f32) -> vec3<f32> {
@@ -187,7 +183,7 @@ fn wall_glass(p: vec2<f32>, d: f32, n: vec2<f32>) -> vec3<f32> {
     let crisp = vec3<f32>(sharp(uv + off * ca).r, sharp(uv + off).g, sharp(uv + off / ca).b);
     glass = mix(glass, crisp, 0.35 + 0.4 * disp);
     // Vivid and clear on bright backgrounds; frosts a little more over dark ones.
-    let lum = dot(blurred(uv, 24.0 * sc), vec3<f32>(0.2126, 0.7152, 0.0722));
+    let lum = dot(textureSampleLevel(blur_tex, samp, uv, 0.0).rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
     glass = vivid(glass, 1.25) * 1.03;
     glass = mix(glass, vec3<f32>(1.0), 0.06 + 0.42 * clamp(0.75 - lum, 0.0, 0.75));
     let facing = dot(n, LIGHT);

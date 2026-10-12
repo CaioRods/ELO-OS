@@ -6,7 +6,7 @@ use crate::view::GlassPanel;
 use vello::wgpu::{self, Device, Queue, TextureFormat, TextureView};
 
 pub const MAX_PANELS: usize = 16;
-pub const SUPERSAMPLE: u32 = 3;
+pub const SUPERSAMPLE: u32 = 1;
 
 pub struct Layer {
     _tex: wgpu::Texture,
@@ -136,7 +136,7 @@ impl Compositor {
     pub fn ensure(&mut self, device: &Device, w: u32, h: u32) -> &Targets {
         if self.targets.as_ref().map(|t| t.size) != Some((w, h)) {
             let bg = layer(device, w * SUPERSAMPLE, h * SUPERSAMPLE);
-            let blur = layer(device, w / 2, h / 2);
+            let blur = layer(device, w / 4, h / 4);
             let ui = layer(device, w * SUPERSAMPLE, h * SUPERSAMPLE);
             let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: None,

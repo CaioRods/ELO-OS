@@ -672,61 +672,51 @@ pub const CTRL_RED: Color = rgb(255, 84, 76);
 pub const CTRL_YELLOW: Color = rgb(255, 196, 46);
 pub const CTRL_GREEN: Color = rgb(44, 204, 112);
 
-fn tint_of(c: Color, amount: f64) -> [f64; 4] {
-    let k = c.components;
-    [k[0] as f64, k[1] as f64, k[2] as f64, amount]
-}
-
-/// Window controls: a single red glass drop in the top-right corner. On hover, a green
-/// square and then a yellow triangle flow out of it like water, gaining color as they
-/// settle. Left to right: minimize (triangle), maximize/restore (square), close (circle).
+/// Window controls: one small red dot in the top-right corner. On hover a green square
+/// and a yellow triangle slide out from behind it (fast, ~120 ms).
+/// Left to right: minimize (triangle), maximize/restore (square), close (circle).
 pub fn window_controls(cx: &mut Ctx, win: &'static str, panel: Rect) {
-    const D: f64 = 22.0;
-    const GAP: f64 = 34.0;
-    let red = Point::new(panel.x1 - 30.0, panel.y0 + 30.0);
-    let open_g = cx.anim.peek(&format!("wc:{win}:g"));
-    let reach = if open_g > 0.3 { 2.0 * GAP + D } else { D * 0.5 + 6.0 };
+    const D: f64 = 12.0;
+    const GAP: f64 = 20.0;
+    let red = Point::new(panel.x1 - 22.0, panel.y0 + 22.0);
+    let open_now = cx.anim.peek(&format!("wc:{win}")) > 0.5;
+    let reach = if open_now { 2.0 * GAP + D } else { D };
     let zone = Rect::new(red.x - reach, red.y - D, red.x + D, red.y + D);
-    let open = zone.contains(cx.mouse) as u8 as f64;
-    // Green leaves first with a quick, bouncy spring; yellow follows, softer and later.
-    let (eg, _) = cx.anim.spring_with(&format!("wc:{win}:g"), open, 190.0, 0.5);
-    let (ey, _) = cx.anim.spring_with(&format!("wc:{win}:y"), open, 120.0, 0.45);
-    let (hover_red, _) = cx.anim.spring_with(&format!("wc:{win}:r"), Circle::new(red, D * 0.7).contains(cx.mouse) as u8 as f64, 260.0, 0.5);
+    let (e, _) = cx.anim.spring_with(&format!("wc:{win}"), zone.contains(cx.mouse) as u8 as f64, 900.0, 1.0);
+    let e = e.clamp(0.0, 1.0);
 
-    let drop = |cx: &mut Ctx, at: Point, size: f64, e: f64, color: Color, triangle: bool, radius: f64| {
-        let r = Rect::new(at.x - size / 2.0, at.y - size / 2.0, at.x + size / 2.0, at.y + size / 2.0);
-        let color_in = ease((e - 0.55) / 0.45);
-        cx.glass.push(GlassPanel {
-            rect: r,
-            radius,
-            overlay: true,
-            strength: (e * 3.0).clamp(0.0, 1.0),
-            solo: false,
-            triangle,
-            tint: tint_of(color, 0.15 + 0.85 * color_in),
-        });
-        r
+    let dot = |cx: &mut Ctx, at: Point, color: Color, alpha: f32, shape: u8| {
+        let fill = Gradient::new_linear((0.0, at.y - D / 2.0), (0.0, at.y + D / 2.0))
+            .with_stops([lighter(color, 0.2).with_alpha(alpha), darker(color, 0.06).with_alpha(alpha)]);
+        let path = match shape {
+            0 => {
+                let mut t = BezPath::new();
+                t.move_to((at.x - D * 0.55, at.y - D * 0.38));
+                t.line_to((at.x + D * 0.55, at.y - D * 0.38));
+                t.line_to((at.x, at.y + D * 0.52));
+                t.close_path();
+                t
+            }
+            1 => RoundedRect::new(at.x - D / 2.0 + 0.5, at.y - D / 2.0 + 0.5, at.x + D / 2.0 - 0.5, at.y + D / 2.0 - 0.5, 2.5).to_path(0.01),
+            _ => Circle::new(at, D / 2.0).to_path(0.01),
+        };
+        let stroke = Stroke::new(0.75).with_join(Join::Round);
+        cx.scene.fill(Fill::NonZero, Affine::IDENTITY, &fill, None, &path);
+        cx.scene.stroke(&stroke, Affine::IDENTITY, darker(color, 0.25).with_alpha(alpha * 0.6), None, &path);
     };
 
-    let sg = D * (0.5 + 0.5 * eg.clamp(0.0, 1.2));
-    let sy = D * (0.5 + 0.55 * ey.clamp(0.0, 1.2));
-    let gpos = Point::new(red.x - GAP * eg, red.y);
-    let ypos = Point::new(red.x - 2.0 * GAP * ey, red.y);
-    if ey > 0.01 {
-        let r = drop(cx, ypos, sy, ey, CTRL_YELLOW, true, 3.5);
-        if ey > 0.6 {
-            cx.hits.push((r.inflate(6.0, 6.0), Hit::Win(win, 0)));
-        }
+    if e > 0.01 {
+        let a = e as f32;
+        dot(cx, Point::new(red.x - 2.0 * GAP * e, red.y), CTRL_YELLOW, a, 0);
+        dot(cx, Point::new(red.x - GAP * e, red.y), CTRL_GREEN, a, 1);
     }
-    if eg > 0.01 {
-        let r = drop(cx, gpos, sg, eg, CTRL_GREEN, false, sg * 0.24);
-        if eg > 0.6 {
-            cx.hits.push((r.inflate(6.0, 6.0), Hit::Win(win, 1)));
-        }
+    dot(cx, red, CTRL_RED, 1.0, 2);
+    let hit = |x: f64| Rect::new(x - GAP / 2.0, red.y - D, x + GAP / 2.0, red.y + D);
+    if e > 0.8 {
+        cx.hits.push((hit(red.x - 2.0 * GAP), Hit::Win(win, 0)));
+        cx.hits.push((hit(red.x - GAP), Hit::Win(win, 1)));
     }
-    let sr = D * (1.0 + 0.08 * hover_red);
-    let r = drop(cx, red, sr, 1.0, CTRL_RED, false, sr / 2.0);
-    cx.hits.push((r.inflate(6.0, 6.0), Hit::Win(win, 2)));
+    cx.hits.push((hit(red.x), Hit::Win(win, 2)));
 }
 
 /// Iridescent soap-film rim and highlight for a bubble of radius r.

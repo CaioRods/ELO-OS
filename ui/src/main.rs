@@ -365,6 +365,8 @@ struct App {
     dragging: Option<Hit>,
     offsets: HashMap<&'static str, Vec2>,
     wins: HashMap<&'static str, Win>,
+    /// --fps counters: (cpu seconds, frames, window start).
+    perf: (f64, u32, Instant),
     grab: Vec2,
     start: Instant,
     last_frame: Instant,
@@ -488,7 +490,7 @@ impl App {
 
         // Wallpaper: drawn into its GPU layers only when the window size changes; every
         // other frame reuses them, so animating the UI costs almost nothing.
-        let (bw, bh) = ((pw / 2).max(1), (ph / 2).max(1));
+        let (bw, bh) = ((pw / 4).max(1), (ph / 4).max(1));
         let mut wall_layers = None;
         if self.wall.as_ref().map(|(s, _)| *s) != Some((pw, ph)) {
             let mut wall = Scene::new();
@@ -588,6 +590,17 @@ impl App {
 
         if self.anim.busy {
             gpu.window.request_redraw();
+        }
+
+        // --fps: report average CPU time per frame every 2 seconds.
+        if std::env::args().any(|a| a == "--fps") {
+            self.perf.0 += now.elapsed().as_secs_f64();
+            self.perf.1 += 1;
+            if (now - self.perf.2).as_secs_f64() > 2.0 {
+                let n = self.perf.1.max(1) as f64;
+                eprintln!("{:.0} fps, {:.2} ms/frame cpu", n / (now - self.perf.2).as_secs_f64(), self.perf.0 / n * 1000.0);
+                self.perf = (0.0, 0, now);
+            }
         }
     }
 }
@@ -712,6 +725,7 @@ fn main() {
         dragging: None,
         offsets: HashMap::new(),
         wins: HashMap::from([("card", Win::default()), ("kit", Win::default())]),
+        perf: (0.0, 0, now),
         grab: Vec2::ZERO,
         start: now,
         last_frame: now,
