@@ -1,4 +1,4 @@
-﻿//! ELO UI prototype: the "Bedroom" panel and a dock in Liquid Glass, rendered on the GPU.
+//! ELO UI prototype: the "Bedroom" panel and a dock in Liquid Glass, rendered on the GPU.
 //!
 //! Frame pipeline:
 //!   wallpaper ──Vello──▶ bg layer (full res) + blur layer (1/4 res)
@@ -13,20 +13,20 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Instant;
 
-use vello::kurbo::{Affine, BezPath, Point, Rect, Vec2};
-use vello::peniko::{Color, Fill, Gradient};
+use vello::kurbo::{Affine, BezPath, Point, Rect, Stroke, Vec2};
+use vello::peniko::{Blob, Color, Fill, Gradient, ImageAlphaType, ImageBrush, ImageData, ImageFormat};
 use vello::util::{RenderContext, RenderSurface};
 use vello::wgpu::{self, CurrentSurfaceTexture};
 use vello::{AaConfig, AaSupport, RenderParams, Renderer, RendererOptions, Scene};
 use winit::application::ApplicationHandler;
-use winit::dpi::LogicalSize;
+use winit::dpi::{LogicalSize, PhysicalSize};
 use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::window::{Window, WindowId};
 
 use compositor::Compositor;
 use text::{Fonts, Weight};
-use view::{Anim, Ctx, Hit, Node, ink, mix, rgb};
+use view::{Anim, Ctx, GlassPanel, Hit, IconKind, Node, ink, mix, rgb};
 
 const LEDS: [(&str, Color); 6] = [
     ("blue", rgb(10, 132, 255)),
@@ -75,17 +75,17 @@ impl Bedroom {
     }
 
     fn dock() -> Node {
-        let icon = |id, g: &str, c| Node::Icon { id, glyph: g.into(), color: c };
+        let icon = |id, kind| Node::Icon { id, kind };
         Node::Glass {
             id: "dock",
             pad: 10.0,
             radius: 30.0,
             child: Box::new(Node::Row(12.0, vec![
-                icon("home", "H", rgb(255, 159, 10)),
-                icon("files", "F", rgb(10, 132, 255)),
-                icon("photos", "P", rgb(255, 55, 95)),
-                icon("studio", "S", rgb(94, 92, 230)),
-                icon("pixel", "X", rgb(48, 176, 199)),
+                icon("home", IconKind::Home),
+                icon("files", IconKind::Files),
+                icon("photos", IconKind::Photos),
+                icon("studio", IconKind::Studio),
+                icon("pixel", IconKind::Pixel),
             ])),
         }
     }
@@ -116,6 +116,7 @@ struct App {
     ctx: RenderContext,
     gpu: Option<Gpu>,
     fonts: Fonts,
+    wallpaper: Option<ImageBrush>,
     state: Bedroom,
     anim: Anim,
     hits: Vec<(Rect, Hit)>,
@@ -149,11 +150,11 @@ impl App {
 
     fn press(&mut self, h: Hit) {
         match h {
-            Hit::Toggle(_) => {
+            Hit::Toggle => {
                 self.state.ac_on = !self.state.ac_on;
                 self.state.ac_cmd();
             }
-            Hit::Swatch(_, i) => {
+            Hit::Swatch(i) => {
                 self.state.led = i;
                 self.state.led_cmd();
             }
@@ -200,7 +201,7 @@ impl App {
 
         // Wallpaper, once at full res and once at 1/4 res as the blur source.
         let mut wall = Scene::new();
-        draw_wallpaper(&mut wall, &mut self.anim, &self.state, w, h);
+        draw_wallpaper(&mut wall, &mut self.anim, &self.state, self.wallpaper.as_ref(), w, h);
         let mut bg = Scene::new();
         bg.append(&wall, Some(Affine::scale(scale)));
         let (bw, bh) = ((pw / 4).max(1), (ph / 4).max(1));
@@ -219,6 +220,12 @@ impl App {
             glass: Vec::new(),
             mouse: self.mouse,
             pressed: self.pressed,
+            active: match self.dragging {
+                Some(Hit::Slider(id, ..)) => Some(id),
+                // Debug: --hold-knob keeps the knob lifted (for screenshots).
+                _ if std::env::args().any(|a| a == "--hold-knob") => Some("temp"),
+                _ => None,
+            },
         };
         let dw = dock.width().unwrap();
         let dh = dock.height(dw);
@@ -228,7 +235,13 @@ impl App {
         body.draw(&mut cx, (w - cw) / 2.0 + self.card_off.x, cy + self.card_off.y, cw);
         dock.draw(&mut cx, (w - dw) / 2.0, h - dh - 18.0, dw);
         self.hits = cx.hits;
-        let panels: Vec<(Rect, f64)> = cx.glass.iter().map(|(r, rad)| (r.scale_from_origin(scale), rad * scale)).collect();
+        // Base panels first, overlay glass (lifted knob) last.
+        let mut panels: Vec<GlassPanel> = cx
+            .glass
+            .iter()
+            .map(|g| GlassPanel { rect: g.rect.scale_from_origin(scale), radius: g.radius * scale, ..*g })
+            .collect();
+        panels.sort_by_key(|g| g.overlay);
         let mut ui = Scene::new();
         ui.append(&layer, Some(Affine::scale(scale)));
 
@@ -252,7 +265,8 @@ impl App {
             }
         };
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
-        gpu.compositor.draw(&dev.device, &dev.queue, &view, scale, &panels);
+        let mouse = Point::new(self.mouse.x * scale, self.mouse.y * scale);
+        gpu.compositor.draw(&dev.device, &dev.queue, &view, scale, mouse, &panels);
         gpu.window.pre_present_notify();
         dev.queue.present(frame);
 
@@ -264,7 +278,19 @@ impl App {
 
 /// Soft dusk wallpaper: layered dunes with gentle gradients, plus room-reactive light
 /// (LED color near the top, warm/cool air glow at the bottom).
-fn draw_wallpaper(s: &mut Scene, anim: &mut Anim, st: &Bedroom, w: f64, h: f64) {
+fn draw_wallpaper(s: &mut Scene, anim: &mut Anim, st: &Bedroom, photo: Option<&ImageBrush>, w: f64, h: f64) {
+    if let Some(img) = photo {
+        // Photo wallpaper, scaled to cover the window, plus a soft LED-colored glow.
+        let (iw, ih) = (img.image.width as f64, img.image.height as f64);
+        let k = (w / iw).max(h / ih);
+        let tf = Affine::translate(((w - iw * k) / 2.0, (h - ih * k) / 2.0)) * Affine::scale(k);
+        s.draw_image(img, tf);
+        let led = LEDS[st.led].1.components;
+        let c = [0, 1, 2].map(|i| anim.spring(&format!("glow:{i}"), led[i] as f64) as f32);
+        glow(s, w * 0.15, h * 0.2, w * 0.45, Color::new([c[0], c[1], c[2], 0.30]));
+        return;
+    }
+
     let sky = Gradient::new_linear((0.0, 0.0), (0.0, h)).with_stops([
         rgb(255, 214, 170),
         rgb(246, 160, 150),
@@ -297,11 +323,60 @@ fn draw_wallpaper(s: &mut Scene, anim: &mut Anim, st: &Bedroom, w: f64, h: f64) 
         s.fill(Fill::NonZero, Affine::IDENTITY, &g, None, &p);
     }
 
+    // Silk ribbons: bundles of thin translucent curves. Fine detail is what lets
+    // the glass show its refraction.
+    let silk = [
+        (0.30, 0.18, rgb(255, 236, 214), rgb(255, 150, 170)),
+        (0.55, -0.12, rgb(255, 190, 220), rgb(150, 140, 255)),
+        (0.72, 0.10, rgb(170, 200, 255), rgb(90, 120, 230)),
+    ];
+    for (b, (base, tilt, c0, c1)) in silk.into_iter().enumerate() {
+        for k in 0..18 {
+            let t = k as f64 / 17.0;
+            let y = h * (base + 0.05 * t);
+            let mut p = BezPath::new();
+            p.move_to((-20.0, y + h * tilt));
+            p.curve_to(
+                (w * 0.30, y - h * (0.16 - 0.05 * t)),
+                (w * 0.62, y + h * (0.14 + 0.03 * b as f64)),
+                (w + 20.0, y - h * tilt * 0.6),
+            );
+            let col = mix(c0, c1, t).with_alpha((0.10 + 0.22 * (1.0 - (t - 0.5).abs() * 2.0)) as f32);
+            s.stroke(&Stroke::new(1.0 + 3.0 * (1.0 - t)), Affine::IDENTITY, col, None, &p);
+        }
+    }
+
     // Air conditioner light: cool cyan to warm amber, only while on.
     let on = anim.spring("glow:ac", st.ac_on as u8 as f64);
     let heat = (st.temp - 16.0) / 14.0;
     let air = mix(rgb(120, 220, 255), rgb(255, 150, 80), heat);
     glow(s, w * 0.8, h * 0.82, w * 0.9, air.with_alpha((0.55 * on) as f32));
+}
+
+/// Looks for ELO_WALLPAPER, then wallpaper.jpg/.jpeg/.png in the current folder.
+fn load_wallpaper() -> Option<ImageBrush> {
+    let mut paths: Vec<std::path::PathBuf> = std::env::var_os("ELO_WALLPAPER").map(Into::into).into_iter().collect();
+    for name in ["wallpaper.jpg", "wallpaper.jpeg", "wallpaper.png"] {
+        paths.push(name.into());
+        paths.push(std::path::Path::new("ui").join(name));
+    }
+    let path = paths.into_iter().find(|p| p.exists())?;
+    let img = match image::open(&path) {
+        Ok(i) => i.to_rgba8(),
+        Err(e) => {
+            eprintln!("wallpaper {}: {e}", path.display());
+            return None;
+        }
+    };
+    let (width, height) = img.dimensions();
+    let data = ImageData {
+        data: Blob::new(Arc::new(img.into_raw())),
+        format: ImageFormat::Rgba8,
+        alpha_type: ImageAlphaType::Alpha,
+        width,
+        height,
+    };
+    Some(ImageBrush::new(data))
 }
 
 fn glow(s: &mut Scene, x: f64, y: f64, size: f64, c: Color) {
@@ -316,7 +391,8 @@ impl ApplicationHandler for App {
         }
         let attrs = Window::default_attributes()
             .with_title("ELO UI — Bedroom")
-            .with_inner_size(LogicalSize::new(520.0, 780.0))
+            .with_inner_size(PhysicalSize::new(1920, 1080))
+            .with_maximized(true)
             .with_min_inner_size(LogicalSize::new(440.0, 720.0));
         let window = Arc::new(el.create_window(attrs).expect("window"));
         let size = window.inner_size();
@@ -379,6 +455,7 @@ fn main() {
         ctx: RenderContext::new(),
         gpu: None,
         fonts: Fonts::load(),
+        wallpaper: load_wallpaper(),
         state: Bedroom { ac_on: true, temp: 23.0, led: 0, last: "Drag the panel — the glass bends what is behind it".into() },
         anim: Anim::default(),
         hits: Vec::new(),

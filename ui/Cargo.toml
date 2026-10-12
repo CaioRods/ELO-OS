@@ -9,6 +9,7 @@ name = "elo-ui"
 path = "src/main.rs"
 
 [dependencies]
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 pollster = "1.0.1"
 skrifa = "0.44"
 vello = "0.11"
