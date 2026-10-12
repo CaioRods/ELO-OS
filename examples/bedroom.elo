@@ -1,0 +1,29 @@
+// Smart-home demo (devices are simulated with print for now)
+var temperature = 29
+var acOn = false
+
+fn ac(on: Bool, temp: Num)
+    print("  AC -> {on}, {temp}C")
+
+fn led(color: Text)
+    print("  LED -> {color}")
+
+// Fires every time the room gets hot
+when temperature > 28 and not acOn
+    print("Room is hot ({temperature}C), turning on the AC")
+    acOn = true
+    ac(true, 23)
+
+// "LED blue and AC at 24 in 3 minutes"
+after 3 min
+    led("blue")
+    ac(true, 24)
+
+// "AC at max in 25 minutes"
+after 25 min
+    ac(true, 30)
+
+// Temperature sensor reading every 10 minutes
+every 10 min times 3
+    temperature = temperature - 2
+    print("Sensor: {temperature}C")

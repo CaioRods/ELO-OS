@@ -1,0 +1,19 @@
+// First Elo program
+let name = "Caio"
+var count = 0
+
+fn greet(who: Text) -> Text
+    return "Hello, {who}! Welcome to Elo."
+
+print(greet(name))
+
+fn fib(n: Num) -> Num
+    if n < 2
+        return n
+    return fib(n - 1) + fib(n - 2)
+
+print("fib(20) = {fib(20)}")
+
+while count < 3
+    count = count + 1
+    print("count is {count}")
