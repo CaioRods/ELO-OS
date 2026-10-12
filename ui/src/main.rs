@@ -1,5 +1,11 @@
-//! ELO UI prototype: the "Bedroom" control panel rendered on the GPU with Vello.
+//! ELO UI prototype: the "Bedroom" panel and a dock in Liquid Glass, rendered on the GPU.
+//!
+//! Frame pipeline:
+//!   wallpaper ──Vello──▶ bg layer (full res) + blur layer (1/4 res)
+//!   controls  ──Vello──▶ ui layer (transparent)
+//!   glass.wgsl combines the three: blur + refraction + specular rim per glass panel.
 
+mod compositor;
 mod text;
 mod view;
 
@@ -7,7 +13,7 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Instant;
 
-use vello::kurbo::{Affine, Point, Rect};
+use vello::kurbo::{Affine, BezPath, Point, Rect, Vec2};
 use vello::peniko::{Color, Fill, Gradient};
 use vello::util::{RenderContext, RenderSurface};
 use vello::wgpu::{self, CurrentSurfaceTexture};
@@ -18,16 +24,17 @@ use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::window::{Window, WindowId};
 
+use compositor::Compositor;
 use text::{Fonts, Weight};
-use view::{Anim, Ctx, Hit, Node, mix, white};
+use view::{Anim, Ctx, Hit, Node, ink, mix, rgb};
 
 const LEDS: [(&str, Color); 6] = [
-    ("blue", Color::from_rgba8(61, 123, 255, 255)),
-    ("purple", Color::from_rgba8(175, 82, 222, 255)),
-    ("red", Color::from_rgba8(255, 69, 58, 255)),
-    ("green", Color::from_rgba8(48, 209, 88, 255)),
-    ("warm", Color::from_rgba8(255, 176, 84, 255)),
-    ("white", Color::from_rgba8(235, 240, 255, 255)),
+    ("blue", rgb(10, 132, 255)),
+    ("purple", rgb(175, 82, 222)),
+    ("red", rgb(255, 69, 58)),
+    ("green", rgb(48, 209, 88)),
+    ("warm", rgb(255, 176, 84)),
+    ("white", rgb(236, 238, 245)),
 ];
 
 /// App state — what `state` declares in Elo:
@@ -43,12 +50,13 @@ impl Bedroom {
     /// The view body — mirrors the Elo source in examples/bedroom_ui.elo.
     fn body(&self) -> Node {
         Node::Glass {
+            id: "card",
             pad: 26.0,
-            radius: 30.0,
+            radius: 34.0,
             child: Box::new(Node::Col(18.0, vec![
                 Node::Col(2.0, vec![
-                    Node::Text("Bedroom".into(), 30.0, Weight::Bold, white(1.0)),
-                    Node::Text("Elo Home · 2 devices".into(), 14.0, Weight::Regular, white(0.55)),
+                    Node::Text("Bedroom".into(), 30.0, Weight::Bold, ink(0.95)),
+                    Node::Text("Elo Home · 2 devices".into(), 14.0, Weight::Regular, ink(0.5)),
                 ]),
                 Node::Divider,
                 Node::Toggle { id: "ac", label: "Air conditioner".into(), on: self.ac_on },
@@ -60,8 +68,24 @@ impl Bedroom {
                     id: "led", label: "LED color".into(),
                     colors: LEDS.iter().map(|l| l.1).collect(), selected: self.led,
                 },
-                Node::Button { id: "sleep", label: "Sleep mode".into(), prominent: true },
-                Node::Text(self.last.clone(), 13.0, Weight::Regular, white(0.5)),
+                Node::Button { id: "sleep", label: "Sleep mode".into(), color: rgb(10, 122, 255) },
+                Node::Text(self.last.clone(), 13.0, Weight::Regular, ink(0.45)),
+            ])),
+        }
+    }
+
+    fn dock() -> Node {
+        let icon = |id, g: &str, c| Node::Icon { id, glyph: g.into(), color: c };
+        Node::Glass {
+            id: "dock",
+            pad: 10.0,
+            radius: 30.0,
+            child: Box::new(Node::Row(12.0, vec![
+                icon("home", "H", rgb(255, 159, 10)),
+                icon("files", "F", rgb(10, 132, 255)),
+                icon("photos", "P", rgb(255, 55, 95)),
+                icon("studio", "S", rgb(94, 92, 230)),
+                icon("pixel", "X", rgb(48, 176, 199)),
             ])),
         }
     }
@@ -85,6 +109,7 @@ struct Gpu {
     window: Arc<Window>,
     surface: RenderSurface<'static>,
     renderer: Renderer,
+    compositor: Compositor,
 }
 
 struct App {
@@ -97,6 +122,8 @@ struct App {
     mouse: Point,
     pressed: Option<&'static str>,
     dragging: Option<Hit>,
+    card_off: Vec2,
+    grab: Vec2,
     last_frame: Instant,
 }
 
@@ -106,13 +133,17 @@ impl App {
     }
 
     fn drag(&mut self, h: Hit) {
-        if let Hit::Slider("temp", x0, x1, min, max) = h {
-            let f = ((self.mouse.x - x0) / (x1 - x0)).clamp(0.0, 1.0);
-            let v = (min + f * (max - min)).round();
-            if v != self.state.temp {
-                self.state.temp = v;
-                self.state.ac_cmd();
+        match h {
+            Hit::Slider("temp", x0, x1, min, max) => {
+                let f = ((self.mouse.x - x0) / (x1 - x0)).clamp(0.0, 1.0);
+                let v = (min + f * (max - min)).round();
+                if v != self.state.temp {
+                    self.state.temp = v;
+                    self.state.ac_cmd();
+                }
             }
+            Hit::Panel("card") => self.card_off = self.mouse.to_vec2() - self.grab,
+            _ => {}
         }
     }
 
@@ -131,16 +162,26 @@ impl App {
                 self.dragging = Some(h);
                 self.drag(h);
             }
+            Hit::Panel("card") => {
+                self.grab = self.mouse.to_vec2() - self.card_off;
+                self.dragging = Some(h);
+            }
+            Hit::Panel(_) => {}
         }
     }
 
     fn release(&mut self) {
         if let Some(id) = self.pressed.take() {
-            if matches!(self.hit_at(self.mouse), Some(Hit::Button(b)) if b == id) && id == "sleep" {
-                self.state.ac_on = true;
-                self.state.temp = 22.0;
-                self.state.led = 2;
-                self.state.command("→ Sleep mode: ac 22°C, led red".into());
+            if matches!(self.hit_at(self.mouse), Some(Hit::Button(b)) if b == id) {
+                match id {
+                    "sleep" => {
+                        self.state.ac_on = true;
+                        self.state.temp = 22.0;
+                        self.state.led = 2;
+                        self.state.command("→ Sleep mode: ac 22°C, led red".into());
+                    }
+                    app => self.state.command(format!("→ open {app}")),
+                }
             }
         }
         self.dragging = None;
@@ -157,34 +198,52 @@ impl App {
         let scale = gpu.window.scale_factor();
         let (w, h) = (pw as f64 / scale, ph as f64 / scale);
 
-        let mut scene = Scene::new();
+        // Wallpaper, once at full res and once at 1/4 res as the blur source.
+        let mut wall = Scene::new();
+        draw_wallpaper(&mut wall, &mut self.anim, &self.state, w, h);
+        let mut bg = Scene::new();
+        bg.append(&wall, Some(Affine::scale(scale)));
+        let (bw, bh) = ((pw / 4).max(1), (ph / 4).max(1));
+        let mut blur = Scene::new();
+        blur.append(&wall, Some(Affine::scale_non_uniform(bw as f64 / w, bh as f64 / h)));
+
+        // Controls.
         let mut layer = Scene::new();
-        draw_backdrop(&mut layer, &mut self.anim, &self.state, w, h);
         let body = self.state.body();
+        let dock = Bedroom::dock();
         let mut cx = Ctx {
             scene: &mut layer,
             fonts: &self.fonts,
             anim: &mut self.anim,
             hits: Vec::new(),
+            glass: Vec::new(),
             mouse: self.mouse,
             pressed: self.pressed,
         };
-        let cw = (w - 56.0).min(420.0);
-        let card_h = body.height(cw);
-        body.draw(&mut cx, (w - cw) / 2.0, ((h - card_h) / 2.0).max(28.0), cw);
+        let dw = dock.width().unwrap();
+        let dh = dock.height(dw);
+        let cw = (w - 56.0).min(400.0);
+        let ch = body.height(cw);
+        let cy = ((h - dh - 24.0 - ch) / 2.0).max(24.0);
+        body.draw(&mut cx, (w - cw) / 2.0 + self.card_off.x, cy + self.card_off.y, cw);
+        dock.draw(&mut cx, (w - dw) / 2.0, h - dh - 18.0, dw);
         self.hits = cx.hits;
-        scene.append(&layer, Some(Affine::scale(scale)));
+        let panels: Vec<(Rect, f64)> = cx.glass.iter().map(|(r, rad)| (r.scale_from_origin(scale), rad * scale)).collect();
+        let mut ui = Scene::new();
+        ui.append(&layer, Some(Affine::scale(scale)));
 
         let dev = &self.ctx.devices[gpu.surface.dev_id];
-        let params = RenderParams {
-            base_color: Color::BLACK,
-            width: pw,
-            height: ph,
-            antialiasing_method: AaConfig::Area,
-        };
-        gpu.renderer
-            .render_to_texture(&dev.device, &dev.queue, &scene, &gpu.surface.target_view, &params)
-            .expect("render failed");
+        let t = gpu.compositor.ensure(&dev.device, pw, ph);
+        let params = |width, height, base_color| RenderParams { base_color, width, height, antialiasing_method: AaConfig::Area };
+        let clear = Color::from_rgba8(0, 0, 0, 0);
+        for (scene, view, p) in [
+            (&bg, &t.bg.view, params(pw, ph, Color::BLACK)),
+            (&blur, &t.blur.view, params(bw, bh, Color::BLACK)),
+            (&ui, &t.ui.view, params(pw, ph, clear)),
+        ] {
+            gpu.renderer.render_to_texture(&dev.device, &dev.queue, scene, view, &p).expect("render failed");
+        }
+
         let frame = match gpu.surface.surface.get_current_texture() {
             CurrentSurfaceTexture::Success(t) | CurrentSurfaceTexture::Suboptimal(t) => t,
             _ => {
@@ -192,10 +251,8 @@ impl App {
                 return;
             }
         };
-        let mut enc = dev.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
-        gpu.surface.blitter.copy(&dev.device, &mut enc, &gpu.surface.target_view, &view);
-        dev.queue.submit([enc.finish()]);
+        gpu.compositor.draw(&dev.device, &dev.queue, &view, scale, &panels);
         gpu.window.pre_present_notify();
         dev.queue.present(frame);
 
@@ -205,31 +262,51 @@ impl App {
     }
 }
 
-/// Wallpaper: deep gradient plus soft light blobs that follow the room state
-/// (LED color glow, warm/cold air glow).
-fn draw_backdrop(s: &mut Scene, anim: &mut Anim, st: &Bedroom, w: f64, h: f64) {
-    let bg = Gradient::new_linear((0.0, 0.0), (w, h)).with_stops([
-        Color::from_rgba8(10, 14, 36, 255),
-        Color::from_rgba8(26, 14, 56, 255),
-        Color::from_rgba8(8, 34, 48, 255),
+/// Soft dusk wallpaper: layered dunes with gentle gradients, plus room-reactive light
+/// (LED color near the top, warm/cool air glow at the bottom).
+fn draw_wallpaper(s: &mut Scene, anim: &mut Anim, st: &Bedroom, w: f64, h: f64) {
+    let sky = Gradient::new_linear((0.0, 0.0), (0.0, h)).with_stops([
+        rgb(255, 214, 170),
+        rgb(246, 160, 150),
+        rgb(160, 130, 200),
+        rgb(70, 86, 170),
     ]);
-    s.fill(Fill::NonZero, Affine::IDENTITY, &bg, None, &Rect::new(0.0, 0.0, w, h));
+    s.fill(Fill::NonZero, Affine::IDENTITY, &sky, None, &Rect::new(0.0, 0.0, w, h));
 
+    // Sun glow and LED glow.
+    glow(s, w * 0.78, h * 0.16, w * 0.7, rgb(255, 244, 214).with_alpha(0.9));
     let led = LEDS[st.led].1.components;
     let c = [0, 1, 2].map(|i| anim.spring(&format!("glow:{i}"), led[i] as f64) as f32);
-    let glow = Color::new([c[0], c[1], c[2], 0.85]);
-    blob(s, w * 0.22, h * 0.18, 300.0, glow);
+    glow(s, w * 0.18, h * 0.22, w * 0.8, Color::new([c[0], c[1], c[2], 0.55]));
 
+    // Dunes, back to front.
+    let dunes = [
+        (0.46, 0.38, 0.55, rgb(232, 140, 160), rgb(180, 120, 200)),
+        (0.60, 0.70, 0.52, rgb(150, 110, 200), rgb(90, 100, 200)),
+        (0.74, 0.58, 0.86, rgb(80, 96, 190), rgb(40, 52, 130)),
+        (0.88, 0.95, 0.80, rgb(46, 58, 140), rgb(24, 30, 80)),
+    ];
+    for (i, (y0, y1, y2, top, bottom)) in dunes.into_iter().enumerate() {
+        let mut p = BezPath::new();
+        p.move_to((0.0, h * y0));
+        p.curve_to((w * 0.3, h * (y0 - 0.12)), (w * 0.55, h * y1), (w, h * y2 - h * 0.06 * i as f64));
+        p.line_to((w, h));
+        p.line_to((0.0, h));
+        p.close_path();
+        let g = Gradient::new_linear((0.0, h * y0 - h * 0.1), (w * 0.3, h)).with_stops([top, bottom]);
+        s.fill(Fill::NonZero, Affine::IDENTITY, &g, None, &p);
+    }
+
+    // Air conditioner light: cool cyan to warm amber, only while on.
     let on = anim.spring("glow:ac", st.ac_on as u8 as f64);
     let heat = (st.temp - 16.0) / 14.0;
-    let air = mix(Color::from_rgba8(40, 200, 255, 255), Color::from_rgba8(255, 120, 60, 255), heat);
-    blob(s, w * 0.85, h * 0.78, 340.0, air.with_alpha((0.15 + 0.6 * on) as f32));
-    blob(s, w * 0.9, h * 0.1, 220.0, Color::from_rgba8(150, 70, 255, 140));
+    let air = mix(rgb(120, 220, 255), rgb(255, 150, 80), heat);
+    glow(s, w * 0.8, h * 0.82, w * 0.9, air.with_alpha((0.55 * on) as f32));
 }
 
-fn blob(s: &mut Scene, x: f64, y: f64, size: f64, c: Color) {
+fn glow(s: &mut Scene, x: f64, y: f64, size: f64, c: Color) {
     let r = Rect::new(x - size / 2.0, y - size / 2.0, x + size / 2.0, y + size / 2.0);
-    s.draw_blurred_rounded_rect(Affine::IDENTITY, r, c, size / 2.0, size / 3.5);
+    s.draw_blurred_rounded_rect(Affine::IDENTITY, r, c, size / 2.0, size / 4.0);
 }
 
 impl ApplicationHandler for App {
@@ -239,8 +316,8 @@ impl ApplicationHandler for App {
         }
         let attrs = Window::default_attributes()
             .with_title("ELO UI — Bedroom")
-            .with_inner_size(LogicalSize::new(460.0, 680.0))
-            .with_min_inner_size(LogicalSize::new(360.0, 600.0));
+            .with_inner_size(LogicalSize::new(520.0, 820.0))
+            .with_min_inner_size(LogicalSize::new(440.0, 760.0));
         let window = Arc::new(el.create_window(attrs).expect("window"));
         let size = window.inner_size();
         let surface = pollster::block_on(self.ctx.create_surface(
@@ -257,8 +334,9 @@ impl ApplicationHandler for App {
             ..Default::default()
         })
         .expect("renderer");
+        let compositor = Compositor::new(&dev.device, surface.format);
         window.request_redraw();
-        self.gpu = Some(Gpu { window, surface, renderer });
+        self.gpu = Some(Gpu { window, surface, renderer, compositor });
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, _: WindowId, ev: WindowEvent) {
@@ -271,7 +349,8 @@ impl ApplicationHandler for App {
                 window.request_redraw();
             }
             WindowEvent::CursorMoved { position, .. } => {
-                self.mouse = { let s = window.scale_factor(); Point::new(position.x / s, position.y / s) };
+                let s = window.scale_factor();
+                self.mouse = Point::new(position.x / s, position.y / s);
                 if let Some(h) = self.dragging {
                     self.drag(h);
                 }
@@ -300,12 +379,14 @@ fn main() {
         ctx: RenderContext::new(),
         gpu: None,
         fonts: Fonts::load(),
-        state: Bedroom { ac_on: false, temp: 24.0, led: 0, last: "Tap a control — commands appear here".into() },
+        state: Bedroom { ac_on: true, temp: 23.0, led: 0, last: "Drag the panel — the glass bends what is behind it".into() },
         anim: Anim::default(),
         hits: Vec::new(),
         mouse: Point::ZERO,
         pressed: None,
         dragging: None,
+        card_off: Vec2::ZERO,
+        grab: Vec2::ZERO,
         last_frame: Instant::now(),
     };
     el.run_app(&mut app).expect("run");

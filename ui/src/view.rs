@@ -1,4 +1,5 @@
 //! ELO UI core: a declarative view tree that is laid out, animated and drawn every frame.
+//! Glass panels are not painted here: they are registered and rendered by the Liquid Glass shader.
 
 use std::collections::HashMap;
 
@@ -8,11 +9,17 @@ use vello::peniko::{Color, Fill, Gradient};
 
 use crate::text::{Fonts, Weight};
 
-pub const ACCENT: Color = Color::from_rgba8(61, 123, 255, 255);
-const GREEN: Color = Color::from_rgba8(52, 199, 89, 255);
+pub const fn rgb(r: u8, g: u8, b: u8) -> Color {
+    Color::from_rgba8(r, g, b, 255)
+}
+
+/// Primary text color (near-black, never pure black).
+pub fn ink(a: f32) -> Color {
+    rgb(28, 28, 32).with_alpha(a)
+}
 
 pub fn white(a: f32) -> Color {
-    Color::from_rgba8(255, 255, 255, 255).with_alpha(a)
+    rgb(255, 255, 255).with_alpha(a)
 }
 
 pub fn mix(a: Color, b: Color, t: f64) -> Color {
@@ -21,15 +28,30 @@ pub fn mix(a: Color, b: Color, t: f64) -> Color {
     Color::new([0, 1, 2, 3].map(|i| x[i] + (y[i] - x[i]) * t))
 }
 
+pub fn lighter(c: Color, t: f64) -> Color {
+    mix(c, white(c.components[3]), t)
+}
+
+pub fn darker(c: Color, t: f64) -> Color {
+    mix(c, rgb(0, 0, 0).with_alpha(c.components[3]), t)
+}
+
+/// Top-to-bottom gradient of a color: the soft "lit from above" look used on every control.
+fn sheen(c: Color, y0: f64, y1: f64, amount: f64) -> Gradient {
+    Gradient::new_linear((0.0, y0), (0.0, y1)).with_stops([lighter(c, amount), c, darker(c, amount * 0.5)])
+}
+
 pub enum Node {
     Col(f64, Vec<Node>),
+    Row(f64, Vec<Node>),
     Text(String, f64, Weight, Color),
     Toggle { id: &'static str, label: String, on: bool },
     Slider { id: &'static str, label: String, value: f64, min: f64, max: f64, enabled: bool, unit: &'static str },
     Swatches { id: &'static str, label: String, colors: Vec<Color>, selected: usize },
-    Button { id: &'static str, label: String, prominent: bool },
+    Button { id: &'static str, label: String, color: Color },
+    Icon { id: &'static str, glyph: String, color: Color },
     Divider,
-    Glass { pad: f64, radius: f64, child: Box<Node> },
+    Glass { id: &'static str, pad: f64, radius: f64, child: Box<Node> },
 }
 
 #[derive(Clone, Copy)]
@@ -39,6 +61,8 @@ pub enum Hit {
     Slider(&'static str, f64, f64, f64, f64),
     Swatch(&'static str, usize),
     Button(&'static str),
+    /// Empty area of a glass panel — dragging moves the panel.
+    Panel(&'static str),
 }
 
 /// Spring animations keyed by name — every visual change eases instead of jumping.
@@ -75,23 +99,51 @@ pub struct Ctx<'a> {
     pub fonts: &'a Fonts,
     pub anim: &'a mut Anim,
     pub hits: Vec<(Rect, Hit)>,
+    /// Glass panels to be rendered by the shader: (rect, corner radius), logical units.
+    pub glass: Vec<(Rect, f64)>,
     pub mouse: Point,
     pub pressed: Option<&'static str>,
 }
 
 const LABEL: f64 = 15.0;
+const ICON: f64 = 54.0;
+
+fn shadow(cx: &mut Ctx, r: Rect, radius: f64, alpha: f32, blur: f64, dy: f64) {
+    let s = Rect::new(r.x0, r.y0 + dy, r.x1, r.y1 + dy);
+    cx.scene.draw_blurred_rounded_rect(Affine::IDENTITY, s, rgb(0, 0, 0).with_alpha(alpha), radius, blur);
+}
+
+/// White knob with a soft sheen and drop shadow (toggles and sliders).
+fn knob(cx: &mut Ctx, r: Rect) {
+    let rad = r.height() / 2.0;
+    shadow(cx, r, rad, 0.22, 4.0, 2.0);
+    let g = Gradient::new_linear((0.0, r.y0), (0.0, r.y1)).with_stops([white(1.0), rgb(242, 242, 246)]);
+    cx.scene.fill(Fill::NonZero, Affine::IDENTITY, &g, None, &r.to_rounded_rect(rad));
+    cx.scene.stroke(&Stroke::new(0.5), Affine::IDENTITY, ink(0.06), None, &r.to_rounded_rect(rad));
+}
 
 impl Node {
+    pub fn width(&self) -> Option<f64> {
+        match self {
+            Node::Icon { .. } => Some(ICON),
+            Node::Row(sp, kids) => Some(kids.iter().filter_map(|k| k.width()).sum::<f64>() + sp * kids.len().saturating_sub(1) as f64),
+            Node::Glass { pad, child, .. } => child.width().map(|w| w + 2.0 * pad),
+            _ => None,
+        }
+    }
+
     pub fn height(&self, w: f64) -> f64 {
         match self {
             Node::Col(sp, kids) => {
                 kids.iter().map(|k| k.height(w)).sum::<f64>() + sp * kids.len().saturating_sub(1) as f64
             }
+            Node::Row(_, kids) => kids.iter().map(|k| k.height(w)).fold(0.0, f64::max),
             Node::Text(_, size, ..) => size * 1.35,
-            Node::Toggle { .. } => 36.0,
-            Node::Slider { .. } => 58.0,
-            Node::Swatches { .. } => 66.0,
+            Node::Toggle { .. } => 34.0,
+            Node::Slider { .. } => 56.0,
+            Node::Swatches { .. } => 64.0,
             Node::Button { .. } => 50.0,
+            Node::Icon { .. } => ICON,
             Node::Divider => 1.0,
             Node::Glass { pad, child, .. } => child.height(w - 2.0 * pad) + 2.0 * pad,
         }
@@ -106,89 +158,113 @@ impl Node {
                     cy += k.height(w) + sp;
                 }
             }
+            Node::Row(sp, kids) => {
+                let mut cx_ = x + (w - self.width().unwrap_or(w)) / 2.0;
+                for k in kids {
+                    let kw = k.width().unwrap_or(0.0);
+                    k.draw(cx, cx_, y, kw);
+                    cx_ += kw + sp;
+                }
+            }
             Node::Text(t, size, weight, color) => cx.fonts.draw(cx.scene, t, *size, *weight, x, y, *color),
             Node::Divider => {
-                cx.scene.fill(Fill::NonZero, Affine::IDENTITY, white(0.12), None, &Rect::new(x, y, x + w, y + 1.0));
+                cx.scene.fill(Fill::NonZero, Affine::IDENTITY, ink(0.08), None, &Rect::new(x, y, x + w, y + 1.0));
             }
             Node::Toggle { id, label, on } => {
-                cx.fonts.draw(cx.scene, label, 17.0, Weight::Regular, x, y + 6.0, white(0.95));
+                cx.fonts.draw(cx.scene, label, 17.0, Weight::Regular, x, y + 5.0, ink(0.92));
                 let t = cx.anim.spring(&format!("toggle:{id}"), *on as u8 as f64);
-                let (tw, th) = (52.0, 32.0);
+                let (tw, th) = (56.0, 30.0);
                 let track = Rect::new(x + w - tw, y + 2.0, x + w, y + 2.0 + th);
-                let fill = mix(white(0.18), GREEN, t);
-                cx.scene.fill(Fill::NonZero, Affine::IDENTITY, fill, None, &track.to_rounded_rect(th / 2.0));
-                let kx = track.x0 + 16.0 + t * (tw - 32.0);
-                let knob = Circle::new((kx, track.y0 + th / 2.0), 13.0);
-                let sh = Rect::new(kx - 13.0, track.y0 + 5.0, kx + 13.0, track.y0 + 31.0);
-                cx.scene.draw_blurred_rounded_rect(Affine::IDENTITY, sh, Color::BLACK.with_alpha(0.3), 13.0, 3.0);
-                cx.scene.fill(Fill::NonZero, Affine::IDENTITY, white(1.0), None, &knob);
-                cx.hits.push((Rect::new(x, y, x + w, y + 36.0), Hit::Toggle(id)));
+                let rr = track.to_rounded_rect(th / 2.0);
+                let off = Gradient::new_linear((0.0, track.y0), (0.0, track.y1)).with_stops([ink(0.14), ink(0.08)]);
+                cx.scene.fill(Fill::NonZero, Affine::IDENTITY, &off, None, &rr);
+                if t > 0.001 {
+                    let on = sheen(rgb(52, 199, 89).with_alpha(t as f32), track.y0, track.y1, 0.25);
+                    cx.scene.fill(Fill::NonZero, Affine::IDENTITY, &on, None, &rr);
+                }
+                let kx = track.x0 + 2.0 + t * (tw - 4.0 - 36.0);
+                knob(cx, Rect::new(kx, track.y0 + 2.0, kx + 36.0, track.y1 - 2.0));
+                cx.hits.push((Rect::new(x, y, x + w, y + 34.0), Hit::Toggle(id)));
             }
             Node::Slider { id, label, value, min, max, enabled, unit } => {
-                let a = if *enabled { 1.0 } else { 0.4 };
-                cx.fonts.draw(cx.scene, label, LABEL, Weight::Regular, x, y, white(0.7 * a));
+                let a = if *enabled { 1.0 } else { 0.35 };
+                cx.fonts.draw(cx.scene, label, LABEL, Weight::Regular, x, y, ink(0.6 * a));
                 let v = format!("{value:.0}{unit}");
                 let vw = cx.fonts.width(&v, LABEL, Weight::Semibold);
-                cx.fonts.draw(cx.scene, &v, LABEL, Weight::Semibold, x + w - vw, y, white(0.95 * a));
+                cx.fonts.draw(cx.scene, &v, LABEL, Weight::Semibold, x + w - vw, y, ink(0.9 * a));
                 let ty = y + 40.0;
                 let frac = cx.anim.spring(&format!("slider:{id}"), (value - min) / (max - min));
                 let track = RoundedRect::new(x, ty - 3.0, x + w, ty + 3.0, 3.0);
-                cx.scene.fill(Fill::NonZero, Affine::IDENTITY, white(0.16), None, &track);
-                let kx = x + 12.0 + frac * (w - 24.0);
-                let filled = RoundedRect::new(x, ty - 3.0, kx, ty + 3.0, 3.0);
-                cx.scene.fill(Fill::NonZero, Affine::IDENTITY, ACCENT.with_alpha(a), None, &filled);
-                let sh = Rect::new(kx - 12.0, ty - 9.0, kx + 12.0, ty + 15.0);
-                cx.scene.draw_blurred_rounded_rect(Affine::IDENTITY, sh, Color::BLACK.with_alpha(0.35 * a), 12.0, 3.0);
-                cx.scene.fill(Fill::NonZero, Affine::IDENTITY, white(a), None, &Circle::new((kx, ty), 12.0));
+                cx.scene.fill(Fill::NonZero, Affine::IDENTITY, ink(0.10), None, &track);
+                let kx = x + 19.0 + frac * (w - 38.0);
+                let fill = Gradient::new_linear((x, 0.0), (x + w, 0.0))
+                    .with_stops([rgb(100, 210, 255).with_alpha(a), rgb(10, 132, 255).with_alpha(a)]);
+                cx.scene.fill(Fill::NonZero, Affine::IDENTITY, &fill, None, &RoundedRect::new(x, ty - 3.0, kx, ty + 3.0, 3.0));
+                knob(cx, Rect::new(kx - 19.0, ty - 12.0, kx + 19.0, ty + 12.0));
                 if *enabled {
                     let r = Rect::new(x, ty - 18.0, x + w, ty + 18.0);
-                    cx.hits.push((r, Hit::Slider(id, x + 12.0, x + w - 12.0, *min, *max)));
+                    cx.hits.push((r, Hit::Slider(id, x + 19.0, x + w - 19.0, *min, *max)));
                 }
             }
             Node::Swatches { id, label, colors, selected } => {
-                cx.fonts.draw(cx.scene, label, LABEL, Weight::Regular, x, y, white(0.7));
-                let cy = y + 46.0;
+                cx.fonts.draw(cx.scene, label, LABEL, Weight::Regular, x, y, ink(0.6));
+                let cy = y + 44.0;
                 let gap = (w - 32.0) / (colors.len() - 1).max(1) as f64;
                 for (i, c) in colors.iter().enumerate() {
-                    let cxp = x + 16.0 + i as f64 * gap;
+                    let px = x + 16.0 + i as f64 * gap;
                     let s = cx.anim.spring(&format!("swatch:{id}:{i}"), (i == *selected) as u8 as f64);
                     if s > 0.01 {
-                        let ring = Circle::new((cxp, cy), 15.0 + 4.0 * s);
-                        cx.scene.stroke(&Stroke::new(2.0), Affine::IDENTITY, white(0.9 * s as f32), None, &ring);
+                        let ring = Circle::new((px, cy), 15.5 + 3.5 * s);
+                        cx.scene.stroke(&Stroke::new(2.0), Affine::IDENTITY, ink(0.75 * s as f32), None, &ring);
                     }
-                    cx.scene.fill(Fill::NonZero, Affine::IDENTITY, *c, None, &Circle::new((cxp, cy), 13.0));
-                    let r = Rect::new(cxp - 18.0, cy - 18.0, cxp + 18.0, cy + 18.0);
-                    cx.hits.push((r, Hit::Swatch(id, i)));
+                    let r = Rect::new(px - 13.0, cy - 13.0, px + 13.0, cy + 13.0);
+                    shadow(cx, r, 13.0, 0.18, 3.0, 1.5);
+                    let g = Gradient::new_radial((px - 4.0, cy - 5.0), 18.0)
+                        .with_stops([lighter(*c, 0.35), *c, darker(*c, 0.12)]);
+                    cx.scene.fill(Fill::NonZero, Affine::IDENTITY, &g, None, &Circle::new((px, cy), 13.0));
+                    cx.hits.push((r.inflate(5.0, 5.0), Hit::Swatch(id, i)));
                 }
             }
-            Node::Button { id, label, prominent } => {
+            Node::Button { id, label, color } => {
                 let r = Rect::new(x, y, x + w, y + 50.0);
                 let hover = r.contains(cx.mouse);
                 let down = hover && cx.pressed == Some(id);
-                let s = cx.anim.spring(&format!("press:{id}"), if down { 0.96 } else { 1.0 });
+                let s = cx.anim.spring(&format!("press:{id}"), if down { 0.965 } else { 1.0 });
                 let h = cx.anim.spring(&format!("hover:{id}"), hover as u8 as f64);
                 let c = r.center();
                 let tf = Affine::translate((c.x, c.y)) * Affine::scale(s) * Affine::translate((-c.x, -c.y));
-                let base = if *prominent { ACCENT } else { white(0.14) };
-                let fill = mix(base, white(1.0), 0.12 * h);
-                cx.scene.fill(Fill::NonZero, tf, fill, None, &r.to_rounded_rect(15.0));
+                let rr = r.to_rounded_rect(25.0);
+                let sh = Rect::new(r.x0 + 10.0, r.y0 + 8.0, r.x1 - 10.0, r.y1 + 6.0);
+                cx.scene.draw_blurred_rounded_rect(tf, sh, darker(*color, 0.2).with_alpha(0.35), 25.0, 12.0);
+                let base = lighter(*color, 0.08 * h);
+                cx.scene.fill(Fill::NonZero, tf, &sheen(base, r.y0, r.y1, 0.22), None, &rr);
+                let rim = Gradient::new_linear((0.0, r.y0), (0.0, r.y1)).with_stops([white(0.55), white(0.0), white(0.12)]);
+                cx.scene.stroke(&Stroke::new(1.0), tf, &rim, None, &rr);
                 let lw = cx.fonts.width(label, 17.0, Weight::Semibold);
-                let ly = y + 25.0 - 17.0 * 0.7;
-                cx.fonts.draw_tf(cx.scene, label, 17.0, Weight::Semibold, tf, c.x - lw / 2.0, ly, white(1.0));
+                cx.fonts.draw_tf(cx.scene, label, 17.0, Weight::Semibold, tf, c.x - lw / 2.0, y + 25.0 - 17.0 * 0.7, white(1.0));
                 cx.hits.push((r, Hit::Button(id)));
             }
-            Node::Glass { pad, radius, child } => {
+            Node::Icon { id, glyph, color } => {
+                let r = Rect::new(x, y, x + ICON, y + ICON);
+                let hover = r.contains(cx.mouse);
+                let lift = cx.anim.spring(&format!("icon:{id}"), if hover { 1.0 } else { 0.0 });
+                let tf = Affine::translate((r.center().x, r.y1)) * Affine::scale(1.0 + 0.12 * lift)
+                    * Affine::translate((-r.center().x, -r.y1 + 3.0 * -lift));
+                let rr = r.to_rounded_rect(ICON * 0.24);
+                cx.scene.draw_blurred_rounded_rect(tf, Rect::new(r.x0 + 4.0, r.y0 + 6.0, r.x1 - 4.0, r.y1 + 3.0), rgb(0, 0, 0).with_alpha(0.22), 13.0, 5.0);
+                let g = Gradient::new_linear((0.0, r.y0), (0.0, r.y1)).with_stops([lighter(*color, 0.35), *color, darker(*color, 0.15)]);
+                cx.scene.fill(Fill::NonZero, tf, &g, None, &rr);
+                let gloss = Gradient::new_linear((0.0, r.y0), (0.0, r.center().y)).with_stops([white(0.35), white(0.0)]);
+                cx.scene.fill(Fill::NonZero, tf, &gloss, None, &rr);
+                let gw = cx.fonts.width(glyph, 24.0, Weight::Bold);
+                cx.fonts.draw_tf(cx.scene, glyph, 24.0, Weight::Bold, tf, r.center().x - gw / 2.0, r.center().y - 16.0, white(0.97));
+                cx.hits.push((r, Hit::Button(id)));
+            }
+            Node::Glass { id, pad, radius, child } => {
                 let h = self.height(w);
                 let r = Rect::new(x, y, x + w, y + h);
-                // Shadow, frosted fill with a top highlight, hairline border.
-                let sh = Rect::new(x + 8.0, y + 18.0, x + w - 8.0, y + h + 10.0);
-                cx.scene.draw_blurred_rounded_rect(Affine::IDENTITY, sh, Color::BLACK.with_alpha(0.45), *radius, 28.0);
-                let rr = r.to_rounded_rect(*radius);
-                cx.scene.fill(Fill::NonZero, Affine::IDENTITY, Color::from_rgba8(20, 22, 40, 120), None, &rr);
-                let g = Gradient::new_linear((x, y), (x, y + h)).with_stops([white(0.20), white(0.06), white(0.03)]);
-                cx.scene.fill(Fill::NonZero, Affine::IDENTITY, &g, None, &rr);
-                let border = Gradient::new_linear((x, y), (x + w, y + h)).with_stops([white(0.45), white(0.08), white(0.25)]);
-                cx.scene.stroke(&Stroke::new(1.0), Affine::IDENTITY, &border, None, &rr);
+                cx.glass.push((r, *radius));
+                cx.hits.push((r, Hit::Panel(id)));
                 child.draw(cx, x + pad, y + pad, w - 2.0 * pad);
             }
         }
