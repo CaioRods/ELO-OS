@@ -8,8 +8,8 @@
 //
 // Glass model: a slab with a rounded bevel. The flat center is lightly blurred and
 // vivid; the bevel is a lens whose slope bends rays outward, showing the surroundings
-// compressed and dispersed. Specular highlights follow the light, which tracks the
-// pointer like a phone tilting in your hand.
+// compressed and dispersed. Thin specular highlights come from a
+// fixed light. Over dark backgrounds the glass frosts slightly for legibility.
 
 struct Panel {
     rect: vec4<f32>,   // x0, y0, x1, y1 in physical pixels
@@ -89,11 +89,9 @@ fn shape(p: vec2<f32>, g: Panel, bevel_px: f32) -> Shape {
     return s;
 }
 
-/// Light from the pointer side: highlights slide around the rim as the pointer moves.
+/// Fixed light from the top-left, like a window above the screen.
 fn light_dir(c: vec2<f32>) -> vec2<f32> {
-    let v = u.mouse - c;
-    let fallback = vec2<f32>(-0.45, -1.0);
-    return normalize(select(fallback, v, dot(v, v) > 1.0) * 0.6 + fallback * 0.4);
+    return normalize(vec2<f32>(-0.45, -1.0));
 }
 
 fn specular(s: Shape, l: vec2<f32>, sc: f32) -> f32 {
@@ -131,7 +129,11 @@ fn base_scene(p: vec2<f32>) -> vec3<f32> {
         );
         let crisp = vec3<f32>(sharp(uv + off * ca).r, sharp(uv + off).g, sharp(uv + off / ca).b);
         glass = mix(glass, crisp, 0.35 + 0.4 * s.disp);
-        glass = vivid(glass, 1.25) * 1.03 + vec3<f32>(0.025);
+        // Vivid and clear on bright backgrounds; frosts a little more over dark ones
+        // so text on the panel stays readable.
+        let lum = dot(blurred(uv, 24.0 * sc), vec3<f32>(0.2126, 0.7152, 0.0722));
+        glass = vivid(glass, 1.25) * 1.03;
+        glass = mix(glass, vec3<f32>(1.0), 0.06 + 0.42 * clamp(0.75 - lum, 0.0, 0.75));
 
         let c = (g.rect.xy + g.rect.zw) * 0.5;
         let l = light_dir(c);

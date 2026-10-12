@@ -1,20 +1,22 @@
-//! ELO UI prototype: the "Bedroom" panel and a dock in Liquid Glass, rendered on the GPU.
+//! ELO UI prototype: Bedroom panel, UI Kit and dock in Liquid Glass, rendered on the GPU.
 //!
 //! Frame pipeline:
-//!   wallpaper ──Vello──▶ bg layer (full res) + blur layer (1/4 res)
-//!   controls  ──Vello──▶ ui layer (transparent)
-//!   glass.wgsl combines the three: blur + refraction + specular rim per glass panel.
+//!   wallpaper ──Vello──▶ bg layer (2x) + blur layer (1/2 res)
+//!   controls  ──Vello──▶ ui layer (2x, transparent)
+//!   glass.wgsl combines them: blur + refraction + specular per glass panel, 2x → 1x downsample.
 
 mod compositor;
 mod text;
 mod view;
+mod wallpaper;
 
+use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Instant;
 
-use vello::kurbo::{Affine, BezPath, Point, Rect, Stroke, Vec2};
-use vello::peniko::{Blob, Color, Fill, Gradient, ImageAlphaType, ImageBrush, ImageData, ImageFormat};
+use vello::kurbo::{Affine, Point, Rect, Vec2};
+use vello::peniko::{Blob, Color, ImageAlphaType, ImageBrush, ImageData, ImageFormat};
 use vello::util::{RenderContext, RenderSurface};
 use vello::wgpu::{self, CurrentSurfaceTexture};
 use vello::{AaConfig, AaSupport, RenderParams, Renderer, RendererOptions, Scene};
@@ -24,9 +26,9 @@ use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::window::{Window, WindowId};
 
-use compositor::Compositor;
+use compositor::{Compositor, SUPERSAMPLE};
 use text::{Fonts, Weight};
-use view::{Anim, Ctx, GlassPanel, Hit, IconKind, Node, ink, mix, rgb};
+use view::{Anim, BLUE, Busy, Ctx, GlassPanel, Hit, IconKind, Node, RED, Style, ink, rgb};
 
 const LEDS: [(&str, Color); 6] = [
     ("blue", rgb(10, 132, 255)),
@@ -36,6 +38,10 @@ const LEDS: [(&str, Color); 6] = [
     ("warm", rgb(255, 176, 84)),
     ("white", rgb(236, 238, 245)),
 ];
+
+const CARD_W: f64 = 400.0;
+const KIT_W: f64 = 760.0;
+const GAP: f64 = 40.0;
 
 /// App state — what `state` declares in Elo:
 ///   state acOn = false, state temp = 24, state led = blue
@@ -53,10 +59,11 @@ impl Bedroom {
             id: "card",
             pad: 26.0,
             radius: 34.0,
+            width: Some(CARD_W),
             child: Box::new(Node::Col(18.0, vec![
                 Node::Col(2.0, vec![
                     Node::Text("Bedroom".into(), 30.0, Weight::Bold, ink(0.95)),
-                    Node::Text("Elo Home · 2 devices".into(), 14.0, Weight::Regular, ink(0.5)),
+                    Node::Text("Elo Home · 2 devices".into(), 14.0, Weight::Regular, ink(0.55)),
                 ]),
                 Node::Divider,
                 Node::Toggle { id: "ac", label: "Air conditioner".into(), on: self.ac_on },
@@ -68,24 +75,8 @@ impl Bedroom {
                     id: "led", label: "LED color".into(),
                     colors: LEDS.iter().map(|l| l.1).collect(), selected: self.led,
                 },
-                Node::Button { id: "sleep", label: "Sleep mode".into(), color: rgb(10, 122, 255) },
-                Node::Text(self.last.clone(), 13.0, Weight::Regular, ink(0.45)),
-            ])),
-        }
-    }
-
-    fn dock() -> Node {
-        let icon = |id, kind| Node::Icon { id, kind };
-        Node::Glass {
-            id: "dock",
-            pad: 10.0,
-            radius: 30.0,
-            child: Box::new(Node::Row(12.0, vec![
-                icon("home", IconKind::Home),
-                icon("files", IconKind::Files),
-                icon("photos", IconKind::Photos),
-                icon("studio", IconKind::Studio),
-                icon("pixel", IconKind::Pixel),
+                Node::Button { id: "sleep", label: "Sleep mode".into(), style: Style::Filled(BLUE), busy: Busy::Idle },
+                Node::Text(self.last.clone(), 13.0, Weight::Regular, ink(0.5)),
             ])),
         }
     }
@@ -105,6 +96,107 @@ impl Bedroom {
     }
 }
 
+/// State of the UI Kit showcase.
+struct Kit {
+    seg: usize,
+    checks: [bool; 3],
+    guests: i32,
+    chips: [bool; 5],
+    wifi: bool,
+    bt: bool,
+    volume: f64,
+    sync: Busy,
+    sync_at: Instant,
+}
+
+impl Kit {
+    fn tick(&mut self) {
+        let t = self.sync_at.elapsed().as_secs_f64();
+        match self.sync {
+            Busy::Loading if t > 2.2 => {
+                self.sync = Busy::Done;
+                self.sync_at = Instant::now();
+            }
+            Busy::Done if t > 2.5 => self.sync = Busy::Idle,
+            _ => {}
+        }
+    }
+
+    fn body(&self, time: f64) -> Node {
+        let btn = |id, label: &str, style| Node::Button { id, label: label.into(), style, busy: Busy::Idle };
+        let progress = (time * 0.25).fract();
+        Node::Glass {
+            id: "kit",
+            pad: 28.0,
+            radius: 34.0,
+            width: Some(KIT_W),
+            child: Box::new(Node::Col(18.0, vec![
+                Node::Col(2.0, vec![
+                    Node::Text("UI Kit".into(), 30.0, Weight::Bold, ink(0.95)),
+                    Node::Text("Elo components · live and interactive".into(), 14.0, Weight::Regular, ink(0.55)),
+                ]),
+                Node::Divider,
+                Node::Section("BUTTONS".into()),
+                Node::Row(12.0, vec![
+                    btn("primary", "Continue", Style::Filled(BLUE)),
+                    btn("tinted", "Secondary", Style::Tinted(BLUE)),
+                    btn("glass", "Glass", Style::Glass),
+                    btn("delete", "Delete", Style::Filled(RED)),
+                ]),
+                Node::Row(12.0, vec![
+                    Node::Button { id: "sync", label: "Sync now".into(), style: Style::Filled(rgb(52, 170, 90)), busy: self.sync },
+                    btn("plain", "Learn more", Style::Plain(BLUE)),
+                ]),
+                Node::Section("SELECTION".into()),
+                Node::Segmented { id: "seg", options: vec!["Day", "Week", "Month", "Year"], selected: self.seg },
+                Node::Row(20.0, vec![
+                    Node::Checkbox { id: "check", index: 0, label: "Sync photos".into(), on: self.checks[0] },
+                    Node::Checkbox { id: "check", index: 1, label: "Notifications".into(), on: self.checks[1] },
+                    Node::Checkbox { id: "check", index: 2, label: "Location".into(), on: self.checks[2] },
+                ]),
+                Node::Chips {
+                    id: "chips",
+                    options: vec!["Living room", "Bedroom", "Kitchen", "Office", "Garden"],
+                    selected: self.chips.to_vec(),
+                },
+                Node::Row(40.0, vec![
+                    Node::Toggle { id: "wifi", label: "Wi-Fi".into(), on: self.wifi },
+                    Node::Toggle { id: "bt", label: "Bluetooth".into(), on: self.bt },
+                ]),
+                Node::Row(40.0, vec![
+                    Node::Stepper { id: "step", label: "Guests".into(), value: self.guests },
+                    Node::Slider { id: "vol", label: "Volume".into(), value: self.volume, min: 0.0, max: 100.0, enabled: true, unit: "%" },
+                ]),
+                Node::Section("LOADING".into()),
+                Node::Row(28.0, vec![
+                    Node::Spinner,
+                    Node::Ring { progress: None },
+                    Node::Ring { progress: Some(progress) },
+                    Node::Dots,
+                    Node::Bar { progress: None },
+                ]),
+            ])),
+        }
+    }
+}
+
+fn dock() -> Node {
+    let icon = |id, kind| Node::Icon { id, kind };
+    Node::Glass {
+        id: "dock",
+        pad: 10.0,
+        radius: 30.0,
+        width: None,
+        child: Box::new(Node::Row(12.0, vec![
+            icon("home", IconKind::Home),
+            icon("files", IconKind::Files),
+            icon("photos", IconKind::Photos),
+            icon("studio", IconKind::Studio),
+            icon("pixel", IconKind::Pixel),
+        ])),
+    }
+}
+
 struct Gpu {
     window: Arc<Window>,
     surface: RenderSurface<'static>,
@@ -116,15 +208,19 @@ struct App {
     ctx: RenderContext,
     gpu: Option<Gpu>,
     fonts: Fonts,
-    wallpaper: Option<ImageBrush>,
+    photo: Option<ImageBrush>,
+    /// Wallpaper scene cache, rebuilt only when the window size changes.
+    wall: Option<((u32, u32), Scene)>,
     state: Bedroom,
+    kit: Kit,
     anim: Anim,
     hits: Vec<(Rect, Hit)>,
     mouse: Point,
     pressed: Option<&'static str>,
     dragging: Option<Hit>,
-    card_off: Vec2,
+    offsets: HashMap<&'static str, Vec2>,
     grab: Vec2,
+    start: Instant,
     last_frame: Instant,
 }
 
@@ -135,36 +231,57 @@ impl App {
 
     fn drag(&mut self, h: Hit) {
         match h {
-            Hit::Slider("temp", x0, x1, min, max) => {
+            Hit::Slider(id, x0, x1, min, max) => {
                 let f = ((self.mouse.x - x0) / (x1 - x0)).clamp(0.0, 1.0);
                 let v = (min + f * (max - min)).round();
-                if v != self.state.temp {
-                    self.state.temp = v;
-                    self.state.ac_cmd();
+                match id {
+                    "temp" if v != self.state.temp => {
+                        self.state.temp = v;
+                        self.state.ac_cmd();
+                    }
+                    "vol" => self.kit.volume = v,
+                    _ => {}
                 }
             }
-            Hit::Panel("card") => self.card_off = self.mouse.to_vec2() - self.grab,
+            Hit::Panel(id) => {
+                self.offsets.insert(id, self.mouse.to_vec2() - self.grab);
+            }
             _ => {}
         }
     }
 
     fn press(&mut self, h: Hit) {
         match h {
-            Hit::Toggle => {
-                self.state.ac_on = !self.state.ac_on;
-                self.state.ac_cmd();
-            }
+            Hit::Toggle(id) => match id {
+                "ac" => {
+                    self.state.ac_on = !self.state.ac_on;
+                    self.state.ac_cmd();
+                }
+                "wifi" => self.kit.wifi = !self.kit.wifi,
+                "bt" => self.kit.bt = !self.kit.bt,
+                _ => {}
+            },
             Hit::Swatch(i) => {
                 self.state.led = i;
                 self.state.led_cmd();
             }
             Hit::Button(id) => self.pressed = Some(id),
+            Hit::Tap(id, i) => {
+                self.pressed = Some(id);
+                match id {
+                    "seg" => self.kit.seg = i,
+                    "check" => self.kit.checks[i] = !self.kit.checks[i],
+                    "step" => self.kit.guests = (self.kit.guests + if i == 0 { -1 } else { 1 }).clamp(0, 99),
+                    "chips" => self.kit.chips[i] = !self.kit.chips[i],
+                    _ => {}
+                }
+            }
             Hit::Slider(..) => {
                 self.dragging = Some(h);
                 self.drag(h);
             }
-            Hit::Panel("card") => {
-                self.grab = self.mouse.to_vec2() - self.card_off;
+            Hit::Panel(id) if id != "dock" => {
+                self.grab = self.mouse.to_vec2() - self.offsets.get(id).copied().unwrap_or_default();
                 self.dragging = Some(h);
             }
             Hit::Panel(_) => {}
@@ -181,7 +298,11 @@ impl App {
                         self.state.led = 2;
                         self.state.command("→ Sleep mode: ac 22°C, led red".into());
                     }
-                    app => self.state.command(format!("→ open {app}")),
+                    "sync" if self.kit.sync == Busy::Idle => {
+                        self.kit.sync = Busy::Loading;
+                        self.kit.sync_at = Instant::now();
+                    }
+                    other => self.state.command(format!("→ tapped {other}")),
                 }
             }
         }
@@ -194,24 +315,47 @@ impl App {
         self.anim.dt = (now - self.last_frame).as_secs_f64();
         self.last_frame = now;
         self.anim.busy = false;
+        let time = (now - self.start).as_secs_f64();
+        self.kit.tick();
 
         let (pw, ph) = (gpu.surface.config.width, gpu.surface.config.height);
         let scale = gpu.window.scale_factor();
         let (w, h) = (pw as f64 / scale, ph as f64 / scale);
+        let ss = SUPERSAMPLE;
 
-        // Wallpaper, once at full res and once at 1/4 res as the blur source.
-        let mut wall = Scene::new();
-        draw_wallpaper(&mut wall, &mut self.anim, &self.state, self.wallpaper.as_ref(), w, h);
-        let mut bg = Scene::new();
-        bg.append(&wall, Some(Affine::scale(scale)));
-        let (bw, bh) = ((pw / 4).max(1), (ph / 4).max(1));
-        let mut blur = Scene::new();
-        blur.append(&wall, Some(Affine::scale_non_uniform(bw as f64 / w, bh as f64 / h)));
+        // Wallpaper: drawn into its GPU layers only when the window size changes; every
+        // other frame reuses them, so animating the UI costs almost nothing.
+        let (bw, bh) = ((pw / 2).max(1), (ph / 2).max(1));
+        let mut wall_layers = None;
+        if self.wall.as_ref().map(|(s, _)| *s) != Some((pw, ph)) {
+            let mut wall = Scene::new();
+            match &self.photo {
+                Some(img) => {
+                    let (iw, ih) = (img.image.width as f64, img.image.height as f64);
+                    let k = (w / iw).max(h / ih);
+                    wall.draw_image(img, Affine::translate(((w - iw * k) / 2.0, (h - ih * k) / 2.0)) * Affine::scale(k));
+                }
+                None => wallpaper::landscape(&mut wall, w, h),
+            }
+            let mut bg = Scene::new();
+            bg.append(&wall, Some(Affine::scale(scale * ss as f64)));
+            let mut blur = Scene::new();
+            blur.append(&wall, Some(Affine::scale_non_uniform(bw as f64 / w, bh as f64 / h)));
+            wall_layers = Some((bg, blur));
+            self.wall = Some(((pw, ph), wall));
+        }
 
         // Controls.
         let mut layer = Scene::new();
-        let body = self.state.body();
-        let dock = Bedroom::dock();
+        let card = self.state.body();
+        let kit = self.kit.body(time);
+        let dock = dock();
+        let active = match self.dragging {
+            Some(Hit::Slider(id, ..)) => Some(id),
+            // Debug: --hold-knob keeps the knob lifted (for screenshots).
+            _ if std::env::args().any(|a| a == "--hold-knob") => Some("temp"),
+            _ => None,
+        };
         let mut cx = Ctx {
             scene: &mut layer,
             fonts: &self.fonts,
@@ -220,42 +364,40 @@ impl App {
             glass: Vec::new(),
             mouse: self.mouse,
             pressed: self.pressed,
-            active: match self.dragging {
-                Some(Hit::Slider(id, ..)) => Some(id),
-                // Debug: --hold-knob keeps the knob lifted (for screenshots).
-                _ if std::env::args().any(|a| a == "--hold-knob") => Some("temp"),
-                _ => None,
-            },
+            active,
+            time,
         };
         let dw = dock.width().unwrap();
         let dh = dock.height(dw);
-        let cw = (w - 56.0).min(400.0);
-        let ch = body.height(cw);
-        let cy = ((h - dh - 24.0 - ch) / 2.0).max(24.0);
-        body.draw(&mut cx, (w - cw) / 2.0 + self.card_off.x, cy + self.card_off.y, cw);
-        dock.draw(&mut cx, (w - dw) / 2.0, h - dh - 18.0, dw);
+        let (ch, kh) = (card.height(CARD_W), kit.height(KIT_W));
+        let x0 = (w - (CARD_W + GAP + KIT_W)) / 2.0;
+        let area = h - dh - 30.0;
+        let off = |id| self.offsets.get(id).copied().unwrap_or_default();
+        let (co, ko) = (off("card"), off("kit"));
+        card.draw(&mut cx, x0 + co.x, ((area - ch) / 2.0).max(20.0) + co.y, CARD_W);
+        kit.draw(&mut cx, x0 + CARD_W + GAP + ko.x, ((area - kh) / 2.0).max(20.0) + ko.y, KIT_W);
+        dock.draw(&mut cx, (w - dw) / 2.0, h - dh - 16.0, dw);
         self.hits = cx.hits;
-        // Base panels first, overlay glass (lifted knob) last.
+        // Base panels first, overlay glass (lifted knobs) last.
         let mut panels: Vec<GlassPanel> = cx
             .glass
             .iter()
             .map(|g| GlassPanel { rect: g.rect.scale_from_origin(scale), radius: g.radius * scale, ..*g })
             .collect();
         panels.sort_by_key(|g| g.overlay);
+        panels.truncate(compositor::MAX_PANELS);
         let mut ui = Scene::new();
-        ui.append(&layer, Some(Affine::scale(scale)));
+        ui.append(&layer, Some(Affine::scale(scale * ss as f64)));
 
         let dev = &self.ctx.devices[gpu.surface.dev_id];
         let t = gpu.compositor.ensure(&dev.device, pw, ph);
         let params = |width, height, base_color| RenderParams { base_color, width, height, antialiasing_method: AaConfig::Area };
         let clear = Color::from_rgba8(0, 0, 0, 0);
-        for (scene, view, p) in [
-            (&bg, &t.bg.view, params(pw, ph, Color::BLACK)),
-            (&blur, &t.blur.view, params(bw, bh, Color::BLACK)),
-            (&ui, &t.ui.view, params(pw, ph, clear)),
-        ] {
-            gpu.renderer.render_to_texture(&dev.device, &dev.queue, scene, view, &p).expect("render failed");
+        if let Some((bg, blur)) = &wall_layers {
+            gpu.renderer.render_to_texture(&dev.device, &dev.queue, bg, &t.bg.view, &params(pw * ss, ph * ss, Color::BLACK)).expect("render failed");
+            gpu.renderer.render_to_texture(&dev.device, &dev.queue, blur, &t.blur.view, &params(bw, bh, Color::BLACK)).expect("render failed");
         }
+        gpu.renderer.render_to_texture(&dev.device, &dev.queue, &ui, &t.ui.view, &params(pw * ss, ph * ss, clear)).expect("render failed");
 
         let frame = match gpu.surface.surface.get_current_texture() {
             CurrentSurfaceTexture::Success(t) | CurrentSurfaceTexture::Suboptimal(t) => t,
@@ -265,8 +407,7 @@ impl App {
             }
         };
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let mouse = Point::new(self.mouse.x * scale, self.mouse.y * scale);
-        gpu.compositor.draw(&dev.device, &dev.queue, &view, scale, mouse, &panels);
+        gpu.compositor.draw(&dev.device, &dev.queue, &view, scale, Point::ZERO, &panels);
         gpu.window.pre_present_notify();
         dev.queue.present(frame);
 
@@ -276,87 +417,11 @@ impl App {
     }
 }
 
-/// Soft dusk wallpaper: layered dunes with gentle gradients, plus room-reactive light
-/// (LED color near the top, warm/cool air glow at the bottom).
-fn draw_wallpaper(s: &mut Scene, anim: &mut Anim, st: &Bedroom, photo: Option<&ImageBrush>, w: f64, h: f64) {
-    if let Some(img) = photo {
-        // Photo wallpaper, scaled to cover the window, plus a soft LED-colored glow.
-        let (iw, ih) = (img.image.width as f64, img.image.height as f64);
-        let k = (w / iw).max(h / ih);
-        let tf = Affine::translate(((w - iw * k) / 2.0, (h - ih * k) / 2.0)) * Affine::scale(k);
-        s.draw_image(img, tf);
-        let led = LEDS[st.led].1.components;
-        let c = [0, 1, 2].map(|i| anim.spring(&format!("glow:{i}"), led[i] as f64) as f32);
-        glow(s, w * 0.15, h * 0.2, w * 0.45, Color::new([c[0], c[1], c[2], 0.30]));
-        return;
-    }
-
-    let sky = Gradient::new_linear((0.0, 0.0), (0.0, h)).with_stops([
-        rgb(255, 214, 170),
-        rgb(246, 160, 150),
-        rgb(160, 130, 200),
-        rgb(70, 86, 170),
-    ]);
-    s.fill(Fill::NonZero, Affine::IDENTITY, &sky, None, &Rect::new(0.0, 0.0, w, h));
-
-    // Sun glow and LED glow.
-    glow(s, w * 0.78, h * 0.16, w * 0.7, rgb(255, 244, 214).with_alpha(0.9));
-    let led = LEDS[st.led].1.components;
-    let c = [0, 1, 2].map(|i| anim.spring(&format!("glow:{i}"), led[i] as f64) as f32);
-    glow(s, w * 0.18, h * 0.22, w * 0.8, Color::new([c[0], c[1], c[2], 0.55]));
-
-    // Dunes, back to front.
-    let dunes = [
-        (0.46, 0.38, 0.55, rgb(232, 140, 160), rgb(180, 120, 200)),
-        (0.60, 0.70, 0.52, rgb(150, 110, 200), rgb(90, 100, 200)),
-        (0.74, 0.58, 0.86, rgb(80, 96, 190), rgb(40, 52, 130)),
-        (0.88, 0.95, 0.80, rgb(46, 58, 140), rgb(24, 30, 80)),
-    ];
-    for (i, (y0, y1, y2, top, bottom)) in dunes.into_iter().enumerate() {
-        let mut p = BezPath::new();
-        p.move_to((0.0, h * y0));
-        p.curve_to((w * 0.3, h * (y0 - 0.12)), (w * 0.55, h * y1), (w, h * y2 - h * 0.06 * i as f64));
-        p.line_to((w, h));
-        p.line_to((0.0, h));
-        p.close_path();
-        let g = Gradient::new_linear((0.0, h * y0 - h * 0.1), (w * 0.3, h)).with_stops([top, bottom]);
-        s.fill(Fill::NonZero, Affine::IDENTITY, &g, None, &p);
-    }
-
-    // Silk ribbons: bundles of thin translucent curves. Fine detail is what lets
-    // the glass show its refraction.
-    let silk = [
-        (0.30, 0.18, rgb(255, 236, 214), rgb(255, 150, 170)),
-        (0.55, -0.12, rgb(255, 190, 220), rgb(150, 140, 255)),
-        (0.72, 0.10, rgb(170, 200, 255), rgb(90, 120, 230)),
-    ];
-    for (b, (base, tilt, c0, c1)) in silk.into_iter().enumerate() {
-        for k in 0..18 {
-            let t = k as f64 / 17.0;
-            let y = h * (base + 0.05 * t);
-            let mut p = BezPath::new();
-            p.move_to((-20.0, y + h * tilt));
-            p.curve_to(
-                (w * 0.30, y - h * (0.16 - 0.05 * t)),
-                (w * 0.62, y + h * (0.14 + 0.03 * b as f64)),
-                (w + 20.0, y - h * tilt * 0.6),
-            );
-            let col = mix(c0, c1, t).with_alpha((0.10 + 0.22 * (1.0 - (t - 0.5).abs() * 2.0)) as f32);
-            s.stroke(&Stroke::new(1.0 + 3.0 * (1.0 - t)), Affine::IDENTITY, col, None, &p);
-        }
-    }
-
-    // Air conditioner light: cool cyan to warm amber, only while on.
-    let on = anim.spring("glow:ac", st.ac_on as u8 as f64);
-    let heat = (st.temp - 16.0) / 14.0;
-    let air = mix(rgb(120, 220, 255), rgb(255, 150, 80), heat);
-    glow(s, w * 0.8, h * 0.82, w * 0.9, air.with_alpha((0.55 * on) as f32));
-}
-
-/// Looks for ELO_WALLPAPER, then wallpaper.jpg/.jpeg/.png in the current folder.
-fn load_wallpaper() -> Option<ImageBrush> {
+/// Photo wallpaper: ELO_WALLPAPER, a wallpaper.jpg/.png override, or the default
+/// assets/wallpapers/big-sur.png. Without any, the built-in vector landscape is used.
+fn load_photo() -> Option<ImageBrush> {
     let mut paths: Vec<std::path::PathBuf> = std::env::var_os("ELO_WALLPAPER").map(Into::into).into_iter().collect();
-    for name in ["wallpaper.jpg", "wallpaper.jpeg", "wallpaper.png"] {
+    for name in ["wallpaper.jpg", "wallpaper.jpeg", "wallpaper.png", "assets/wallpapers/big-sur.png"] {
         paths.push(name.into());
         paths.push(std::path::Path::new("ui").join(name));
     }
@@ -379,21 +444,16 @@ fn load_wallpaper() -> Option<ImageBrush> {
     Some(ImageBrush::new(data))
 }
 
-fn glow(s: &mut Scene, x: f64, y: f64, size: f64, c: Color) {
-    let r = Rect::new(x - size / 2.0, y - size / 2.0, x + size / 2.0, y + size / 2.0);
-    s.draw_blurred_rounded_rect(Affine::IDENTITY, r, c, size / 2.0, size / 4.0);
-}
-
 impl ApplicationHandler for App {
     fn resumed(&mut self, el: &ActiveEventLoop) {
         if self.gpu.is_some() {
             return;
         }
         let attrs = Window::default_attributes()
-            .with_title("ELO UI — Bedroom")
+            .with_title("ELO UI")
             .with_inner_size(PhysicalSize::new(1920, 1080))
             .with_maximized(true)
-            .with_min_inner_size(LogicalSize::new(440.0, 720.0));
+            .with_min_inner_size(LogicalSize::new(1280.0, 760.0));
         let window = Arc::new(el.create_window(attrs).expect("window"));
         let size = window.inner_size();
         let surface = pollster::block_on(self.ctx.create_surface(
@@ -451,20 +511,34 @@ impl ApplicationHandler for App {
 
 fn main() {
     let el = EventLoop::new().expect("event loop");
+    let now = Instant::now();
     let mut app = App {
         ctx: RenderContext::new(),
         gpu: None,
         fonts: Fonts::load(),
-        wallpaper: load_wallpaper(),
-        state: Bedroom { ac_on: true, temp: 23.0, led: 0, last: "Drag the panel — the glass bends what is behind it".into() },
+        photo: load_photo(),
+        wall: None,
+        state: Bedroom { ac_on: true, temp: 23.0, led: 0, last: "Drag the panels — the glass bends what is behind it".into() },
+        kit: Kit {
+            seg: 1,
+            checks: [true, false, true],
+            guests: 2,
+            chips: [true, true, false, false, false],
+            wifi: true,
+            bt: false,
+            volume: 60.0,
+            sync: Busy::Idle,
+            sync_at: now,
+        },
         anim: Anim::default(),
         hits: Vec::new(),
         mouse: Point::ZERO,
         pressed: None,
         dragging: None,
-        card_off: Vec2::ZERO,
+        offsets: HashMap::new(),
         grab: Vec2::ZERO,
-        last_frame: Instant::now(),
+        start: now,
+        last_frame: now,
     };
     el.run_app(&mut app).expect("run");
 }

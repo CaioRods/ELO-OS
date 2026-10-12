@@ -6,6 +6,7 @@ use crate::view::GlassPanel;
 use vello::wgpu::{self, Device, Queue, TextureFormat, TextureView};
 
 pub const MAX_PANELS: usize = 8;
+pub const SUPERSAMPLE: u32 = 2;
 
 pub struct Layer {
     _tex: wgpu::Texture,
@@ -129,12 +130,14 @@ impl Compositor {
         Compositor { pipeline, layout, sampler, uniforms, targets: None }
     }
 
-    /// (Re)creates the layers when the window size changes.
+    /// (Re)creates the layers when the window size changes. Wallpaper and UI are rendered at
+    /// SUPERSAMPLE x the window size; sampling at pixel centers then averages each block,
+    /// which removes jaggies from every edge (shapes, text, glass rims).
     pub fn ensure(&mut self, device: &Device, w: u32, h: u32) -> &Targets {
         if self.targets.as_ref().map(|t| t.size) != Some((w, h)) {
-            let bg = layer(device, w, h);
-            let blur = layer(device, w / 4, h / 4);
-            let ui = layer(device, w, h);
+            let bg = layer(device, w * SUPERSAMPLE, h * SUPERSAMPLE);
+            let blur = layer(device, w / 2, h / 2);
+            let ui = layer(device, w * SUPERSAMPLE, h * SUPERSAMPLE);
             let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: None,
                 layout: &self.layout,

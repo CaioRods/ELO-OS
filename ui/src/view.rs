@@ -2,16 +2,21 @@
 //! Glass panels are not painted here: they are registered and rendered by the Liquid Glass shader.
 
 use std::collections::HashMap;
+use std::f64::consts::{PI, TAU};
 
 use vello::Scene;
-use vello::kurbo::{Affine, BezPath, Circle, Ellipse, Point, Rect, RoundedRect, Shape, Stroke};
-use vello::peniko::{Color, Fill, Gradient};
+use vello::kurbo::{Affine, Arc, BezPath, Cap, Circle, Ellipse, Join, Point, Rect, RoundedRect, Shape, Stroke};
+use vello::peniko::{Color, Fill, Gradient, Mix};
 
 use crate::text::{Fonts, Weight};
 
 pub const fn rgb(r: u8, g: u8, b: u8) -> Color {
     Color::from_rgba8(r, g, b, 255)
 }
+
+pub const BLUE: Color = rgb(10, 122, 255);
+pub const GREEN: Color = rgb(52, 199, 89);
+pub const RED: Color = rgb(255, 59, 48);
 
 /// Primary text color (near-black, never pure black).
 pub fn ink(a: f32) -> Color {
@@ -41,6 +46,11 @@ fn sheen(c: Color, y0: f64, y1: f64, amount: f64) -> Gradient {
     Gradient::new_linear((0.0, y0), (0.0, y1)).with_stops([lighter(c, amount), c, darker(c, amount * 0.5)])
 }
 
+fn ease(t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
 /// A glass shape for the compositor (logical units until main scales it).
 #[derive(Clone, Copy, Default)]
 pub struct GlassPanel {
@@ -60,26 +70,53 @@ pub enum IconKind {
     Pixel,
 }
 
+#[derive(Clone, Copy)]
+pub enum Style {
+    Filled(Color),
+    Tinted(Color),
+    Glass,
+    Plain(Color),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Busy {
+    Idle,
+    Loading,
+    Done,
+}
+
 pub enum Node {
     Col(f64, Vec<Node>),
+    /// Fixed-width children keep their width; the rest share the remaining space.
     Row(f64, Vec<Node>),
     Text(String, f64, Weight, Color),
+    Section(String),
     Toggle { id: &'static str, label: String, on: bool },
     Slider { id: &'static str, label: String, value: f64, min: f64, max: f64, enabled: bool, unit: &'static str },
     Swatches { id: &'static str, label: String, colors: Vec<Color>, selected: usize },
-    Button { id: &'static str, label: String, color: Color },
+    Button { id: &'static str, label: String, style: Style, busy: Busy },
+    Segmented { id: &'static str, options: Vec<&'static str>, selected: usize },
+    Checkbox { id: &'static str, index: usize, label: String, on: bool },
+    Stepper { id: &'static str, label: String, value: i32 },
+    Chips { id: &'static str, options: Vec<&'static str>, selected: Vec<bool> },
+    Spinner,
+    Ring { progress: Option<f64> },
+    Bar { progress: Option<f64> },
+    Dots,
     Icon { id: &'static str, kind: IconKind },
     Divider,
-    Glass { id: &'static str, pad: f64, radius: f64, child: Box<Node> },
+    Glass { id: &'static str, pad: f64, radius: f64, width: Option<f64>, child: Box<Node> },
 }
 
 #[derive(Clone, Copy)]
 pub enum Hit {
-    Toggle,
+    Toggle(&'static str),
     /// id, track start x, track end x, min, max
     Slider(&'static str, f64, f64, f64, f64),
     Swatch(usize),
     Button(&'static str),
+    /// Generic tap on a part of a control: (control id, index).
+    Tap(&'static str, usize),
     /// Empty area of a glass panel — dragging moves the panel.
     Panel(&'static str),
 }
@@ -130,6 +167,8 @@ pub struct Ctx<'a> {
     pub pressed: Option<&'static str>,
     /// Slider currently being dragged.
     pub active: Option<&'static str>,
+    /// Seconds since start, for looping animations (spinners, loaders).
+    pub time: f64,
 }
 
 const LABEL: f64 = 15.0;
@@ -140,16 +179,52 @@ fn shadow(cx: &mut Ctx, r: Rect, radius: f64, alpha: f32, blur: f64, dy: f64) {
     cx.scene.draw_blurred_rounded_rect(Affine::IDENTITY, s, rgb(0, 0, 0).with_alpha(alpha), radius, blur);
 }
 
-/// White knob with a soft sheen and drop shadow (toggles and sliders).
+/// White knob with a soft sheen and drop shadow (toggles, sliders, segmented control).
 fn knob(cx: &mut Ctx, r: Rect, alpha: f32) {
     if alpha <= 0.005 {
         return;
     }
-    let rad = r.height() / 2.0;
-    shadow(cx, r, rad, 0.22 * alpha, 4.0, 2.0);
+    let rad = (r.height() / 2.0).min(r.width() / 2.0);
+    shadow(cx, r, rad, 0.20 * alpha, 4.0, 2.0);
     let g = Gradient::new_linear((0.0, r.y0), (0.0, r.y1)).with_stops([white(alpha), rgb(240, 240, 245).with_alpha(alpha)]);
     cx.scene.fill(Fill::NonZero, Affine::IDENTITY, &g, None, &r.to_rounded_rect(rad));
     cx.scene.stroke(&Stroke::new(0.5), Affine::IDENTITY, ink(0.06 * alpha), None, &r.to_rounded_rect(rad));
+}
+
+fn round_stroke(w: f64) -> Stroke {
+    Stroke::new(w).with_caps(Cap::Round).with_join(Join::Round)
+}
+
+/// Check mark drawn progressively (t = 0..1).
+fn check(cx: &mut Ctx, c: Point, size: f64, t: f64, color: Color, tf: Affine) {
+    if t <= 0.0 {
+        return;
+    }
+    let a = Point::new(c.x - size * 0.42, c.y + size * 0.02);
+    let b = Point::new(c.x - size * 0.12, c.y + size * 0.32);
+    let d = Point::new(c.x + size * 0.45, c.y - size * 0.34);
+    let mut p = BezPath::new();
+    p.move_to(a);
+    p.line_to(a.lerp(b, (t / 0.4).min(1.0)));
+    if t > 0.4 {
+        p.line_to(b.lerp(d, (t - 0.4) / 0.6));
+    }
+    cx.scene.stroke(&round_stroke(size * 0.16), tf, color, None, &p);
+}
+
+fn spinner(cx: &mut Ctx, c: Point, r: f64, color: Color) {
+    let n = 12;
+    let head = cx.time * 12.0;
+    for i in 0..n {
+        let a = i as f64 / n as f64 * TAU - PI / 2.0;
+        let age = (head - i as f64).rem_euclid(n as f64) / n as f64;
+        let mut p = BezPath::new();
+        p.move_to((c.x + a.cos() * r * 0.45, c.y + a.sin() * r * 0.45));
+        p.line_to((c.x + a.cos() * r, c.y + a.sin() * r));
+        let alpha = 0.15 + 0.85 * (1.0 - age);
+        cx.scene.stroke(&round_stroke(r * 0.2), Affine::IDENTITY, color.with_alpha(color.components[3] * alpha as f32), None, &p);
+    }
+    cx.anim.busy = true;
 }
 
 fn icon_art(cx: &mut Ctx, kind: IconKind, r: Rect, tf: Affine) {
@@ -167,13 +242,13 @@ fn icon_art(cx: &mut Ctx, kind: IconKind, r: Rect, tf: Affine) {
             roof.line_to(p(0.27, 0.56));
             roof.close_path();
             fill(cx, white(0.97), roof);
-            fill(cx, white(0.97), RoundedRect::from_points(p(0.31, 0.50), p(0.69, 0.78), 3.0).to_path(0.1));
-            fill(cx, rgb(255, 140, 20), RoundedRect::from_points(p(0.44, 0.60), p(0.56, 0.78), 2.0).to_path(0.1));
+            fill(cx, white(0.97), RoundedRect::from_points(p(0.31, 0.50), p(0.69, 0.78), 3.0).to_path(0.01));
+            fill(cx, rgb(255, 140, 20), RoundedRect::from_points(p(0.44, 0.60), p(0.56, 0.78), 2.0).to_path(0.01));
         }
         IconKind::Files => {
-            fill(cx, white(0.75), RoundedRect::from_points(p(0.20, 0.26), p(0.50, 0.40), 4.0).to_path(0.1));
-            fill(cx, white(0.75), RoundedRect::from_points(p(0.20, 0.32), p(0.80, 0.74), 5.0).to_path(0.1));
-            fill(cx, white(0.97), RoundedRect::from_points(p(0.20, 0.40), p(0.80, 0.76), 5.0).to_path(0.1));
+            fill(cx, white(0.75), RoundedRect::from_points(p(0.20, 0.26), p(0.50, 0.40), 4.0).to_path(0.01));
+            fill(cx, white(0.75), RoundedRect::from_points(p(0.20, 0.32), p(0.80, 0.74), 5.0).to_path(0.01));
+            fill(cx, white(0.97), RoundedRect::from_points(p(0.20, 0.40), p(0.80, 0.76), 5.0).to_path(0.01));
         }
         IconKind::Photos => {
             let petals = [
@@ -181,13 +256,13 @@ fn icon_art(cx: &mut Ctx, kind: IconKind, r: Rect, tf: Affine) {
                 rgb(90, 110, 255), rgb(40, 180, 240), rgb(50, 200, 120), rgb(170, 220, 40),
             ];
             for (i, col) in petals.iter().enumerate() {
-                let a = i as f64 * std::f64::consts::TAU / 8.0;
+                let a = i as f64 * TAU / 8.0;
                 let pc = Point::new(c.x + a.cos() * s * 0.15, c.y + a.sin() * s * 0.15);
-                fill(cx, col.with_alpha(0.72), Ellipse::new(pc, (s * 0.17, s * 0.09), a).to_path(0.1));
+                fill(cx, col.with_alpha(0.72), Ellipse::new(pc, (s * 0.17, s * 0.09), a).to_path(0.01));
             }
         }
         IconKind::Studio => {
-            fill(cx, white(0.97), RoundedRect::from_points(p(0.20, 0.40), p(0.80, 0.76), 5.0).to_path(0.1));
+            fill(cx, white(0.97), RoundedRect::from_points(p(0.20, 0.40), p(0.80, 0.76), 5.0).to_path(0.01));
             let mut bar = BezPath::new();
             bar.move_to(p(0.20, 0.26));
             bar.line_to(p(0.78, 0.18));
@@ -204,9 +279,9 @@ fn icon_art(cx: &mut Ctx, kind: IconKind, r: Rect, tf: Affine) {
         }
         IconKind::Pixel => {
             for (i, col) in [rgb(255, 80, 120), rgb(255, 200, 60), rgb(60, 170, 255)].iter().enumerate() {
-                let a = -std::f64::consts::FRAC_PI_2 + i as f64 * std::f64::consts::TAU / 3.0;
+                let a = -PI / 2.0 + i as f64 * TAU / 3.0;
                 let pc = Point::new(c.x + a.cos() * s * 0.11, c.y + 0.02 * s + a.sin() * s * 0.11);
-                fill(cx, col.with_alpha(0.85), Circle::new(pc, s * 0.18).to_path(0.1));
+                fill(cx, col.with_alpha(0.85), Circle::new(pc, s * 0.18).to_path(0.01));
             }
         }
     }
@@ -222,14 +297,34 @@ fn icon_bg(kind: IconKind) -> (Color, Color) {
     }
 }
 
+/// Press feedback shared by tappable controls: a springy scale around the center.
+fn press_tf(cx: &mut Ctx, key: &str, r: Rect, down: bool) -> Affine {
+    let (s, _) = cx.anim.spring_with(&format!("press:{key}"), if down { 0.955 } else { 1.0 }, 320.0, 0.5);
+    let c = r.center();
+    Affine::translate((c.x, c.y)) * Affine::scale(s) * Affine::translate((-c.x, -c.y))
+}
+
 impl Node {
+    /// Fixed width, if the node has one.
     pub fn width(&self) -> Option<f64> {
         match self {
             Node::Icon { .. } => Some(ICON),
-            Node::Row(sp, kids) => Some(kids.iter().filter_map(|k| k.width()).sum::<f64>() + sp * kids.len().saturating_sub(1) as f64),
+            Node::Spinner | Node::Ring { .. } => Some(40.0),
+            Node::Dots => Some(52.0),
+            Node::Row(sp, kids) if kids.iter().all(|k| k.width().is_some()) => {
+                Some(kids.iter().filter_map(|k| k.width()).sum::<f64>() + sp * kids.len().saturating_sub(1) as f64)
+            }
+            Node::Glass { width: Some(w), .. } => Some(*w),
             Node::Glass { pad, child, .. } => child.width().map(|w| w + 2.0 * pad),
             _ => None,
         }
+    }
+
+    fn row_widths(sp: f64, kids: &[Node], w: f64) -> Vec<f64> {
+        let fixed: f64 = kids.iter().filter_map(|k| k.width()).sum();
+        let flex = kids.iter().filter(|k| k.width().is_none()).count();
+        let rest = (w - fixed - sp * kids.len().saturating_sub(1) as f64).max(0.0);
+        kids.iter().map(|k| k.width().unwrap_or(rest / flex.max(1) as f64)).collect()
     }
 
     pub fn height(&self, w: f64) -> f64 {
@@ -237,12 +332,21 @@ impl Node {
             Node::Col(sp, kids) => {
                 kids.iter().map(|k| k.height(w)).sum::<f64>() + sp * kids.len().saturating_sub(1) as f64
             }
-            Node::Row(_, kids) => kids.iter().map(|k| k.height(w)).fold(0.0, f64::max),
+            Node::Row(sp, kids) => {
+                let ws = Self::row_widths(*sp, kids, w);
+                kids.iter().zip(ws).map(|(k, kw)| k.height(kw)).fold(0.0, f64::max)
+            }
             Node::Text(_, size, ..) => size * 1.35,
+            Node::Section(_) => 16.0,
             Node::Toggle { .. } => 34.0,
             Node::Slider { .. } => 56.0,
             Node::Swatches { .. } => 64.0,
-            Node::Button { .. } => 50.0,
+            Node::Button { .. } => 46.0,
+            Node::Segmented { .. } => 36.0,
+            Node::Checkbox { .. } => 26.0,
+            Node::Stepper { .. } => 56.0,
+            Node::Chips { .. } => 34.0,
+            Node::Spinner | Node::Ring { .. } | Node::Bar { .. } | Node::Dots => 40.0,
             Node::Icon { .. } => ICON,
             Node::Divider => 1.0,
             Node::Glass { pad, child, .. } => child.height(w - 2.0 * pad) + 2.0 * pad,
@@ -259,14 +363,16 @@ impl Node {
                 }
             }
             Node::Row(sp, kids) => {
-                let mut kx = x + (w - self.width().unwrap_or(w)) / 2.0;
-                for k in kids {
-                    let kw = k.width().unwrap_or(0.0);
+                let ws = Self::row_widths(*sp, kids, w);
+                let total: f64 = ws.iter().sum::<f64>() + sp * kids.len().saturating_sub(1) as f64;
+                let mut kx = x + ((w - total) / 2.0).max(0.0);
+                for (k, kw) in kids.iter().zip(ws) {
                     k.draw(cx, kx, y, kw);
                     kx += kw + sp;
                 }
             }
             Node::Text(t, size, weight, color) => cx.fonts.draw(cx.scene, t, *size, *weight, x, y, *color),
+            Node::Section(t) => cx.fonts.draw(cx.scene, t, 12.0, Weight::Semibold, x, y, ink(0.45)),
             Node::Divider => {
                 cx.scene.fill(Fill::NonZero, Affine::IDENTITY, ink(0.10), None, &Rect::new(x, y, x + w, y + 1.0));
             }
@@ -280,14 +386,14 @@ impl Node {
                 cx.scene.fill(Fill::NonZero, Affine::IDENTITY, &off, None, &rr);
                 let tc = t.clamp(0.0, 1.0);
                 if tc > 0.001 {
-                    let on = sheen(rgb(52, 199, 89).with_alpha(tc as f32), track.y0, track.y1, 0.25);
+                    let on = sheen(GREEN.with_alpha(tc as f32), track.y0, track.y1, 0.25);
                     cx.scene.fill(Fill::NonZero, Affine::IDENTITY, &on, None, &rr);
                 }
                 // The knob stretches in the direction it travels.
                 let stretch = (v.abs() * 0.05).min(10.0);
                 let kx = track.x0 + 2.0 + t * (tw - 4.0 - 36.0);
                 knob(cx, Rect::new(kx - stretch * 0.3, track.y0 + 2.0, kx + 36.0 + stretch * 0.7, track.y1 - 2.0), 1.0);
-                cx.hits.push((Rect::new(x, y, x + w, y + 34.0), Hit::Toggle));
+                cx.hits.push((Rect::new(x, y, x + w, y + 34.0), Hit::Toggle(id)));
             }
             Node::Slider { id, label, value, min, max, enabled, unit } => {
                 let a = if *enabled { 1.0 } else { 0.35 };
@@ -298,7 +404,7 @@ impl Node {
                 let ty = y + 40.0;
                 let span = w - 38.0;
                 let active = cx.active == Some(*id);
-                // Water-like: soft, under-damped follow; lift into glass while held.
+                // Water-like: soft, under-damped follow; turns into glass while held.
                 let (frac, vel) = cx.anim.spring_with(&format!("slider:{id}"), (value - min) / (max - min), 140.0, 0.48);
                 let (lift, _) = cx.anim.spring_with(&format!("lift:{id}"), active as u8 as f64, 210.0, 0.58);
                 let lift = lift.max(0.0);
@@ -311,14 +417,12 @@ impl Node {
                 let fill_end = kx.clamp(x + 3.0, x + w);
                 cx.scene.fill(Fill::NonZero, Affine::IDENTITY, &fill, None, &RoundedRect::new(x, ty - 3.0, fill_end, ty + 3.0, 3.0));
 
-                // Shape: grows and rises when lifted; stretches along the motion, thins across it.
                 let speed = (vel * span).abs();
                 let stretch = (speed / 1100.0).min(0.55) * (0.35 + 0.65 * lift);
                 let kw = 38.0 * (1.0 + 0.6 * lift) * (1.0 + stretch);
                 let kh = 24.0 * (1.0 + 0.75 * lift) * (1.0 - 0.3 * stretch);
                 let lean = (vel * span).signum() * stretch * 6.0;
-                let ky = ty; // stays centered on the track while it grows into glass
-                let kr = Rect::new(kx - kw / 2.0 - lean, ky - kh / 2.0, kx + kw / 2.0 - lean, ky + kh / 2.0);
+                let kr = Rect::new(kx - kw / 2.0 - lean, ty - kh / 2.0, kx + kw / 2.0 - lean, ty + kh / 2.0);
                 knob(cx, kr, (1.0 - lift * 1.6).clamp(0.0, 1.0) as f32);
                 if lift > 0.01 {
                     cx.glass.push(GlassPanel { rect: kr, radius: kh / 2.0, overlay: true, strength: lift.min(1.0) });
@@ -348,30 +452,179 @@ impl Node {
                     cx.hits.push((r.inflate(5.0, 5.0), Hit::Swatch(i)));
                 }
             }
-            Node::Button { id, label, color } => {
-                let r = Rect::new(x, y, x + w, y + 50.0);
-                let hover = r.contains(cx.mouse);
-                let down = hover && cx.pressed == Some(id);
-                let (s, _) = cx.anim.spring_with(&format!("press:{id}"), if down { 0.955 } else { 1.0 }, 320.0, 0.5);
-                let h = cx.anim.spring(&format!("hover:{id}"), hover as u8 as f64);
+            Node::Button { id, label, style, busy } => {
+                let r = Rect::new(x, y, x + w, y + 46.0);
+                let down = r.contains(cx.mouse) && cx.pressed == Some(id);
+                let tf = press_tf(cx, id, r, down);
+                let rr = r.to_rounded_rect(23.0);
+                let fg = match *style {
+                    Style::Filled(c) => {
+                        let sh = Rect::new(r.x0 + 10.0, r.y0 + 8.0, r.x1 - 10.0, r.y1 + 5.0);
+                        cx.scene.draw_blurred_rounded_rect(tf, sh, darker(c, 0.2).with_alpha(0.30), 23.0, 10.0);
+                        cx.scene.fill(Fill::NonZero, tf, &sheen(c, r.y0, r.y1, 0.22), None, &rr);
+                        let rim = Gradient::new_linear((0.0, r.y0), (0.0, r.y1)).with_stops([white(0.5), white(0.0), white(0.1)]);
+                        cx.scene.stroke(&Stroke::new(1.0), tf, &rim, None, &rr);
+                        white(1.0)
+                    }
+                    Style::Tinted(c) => {
+                        let g = Gradient::new_linear((0.0, r.y0), (0.0, r.y1)).with_stops([c.with_alpha(0.18), c.with_alpha(0.12)]);
+                        cx.scene.fill(Fill::NonZero, tf, &g, None, &rr);
+                        darker(c, 0.05)
+                    }
+                    Style::Glass => {
+                        let gr = tf.transform_rect_bbox(r);
+                        cx.glass.push(GlassPanel { rect: gr, radius: gr.height() / 2.0, overlay: false, strength: 1.0 });
+                        ink(0.88)
+                    }
+                    Style::Plain(c) => c,
+                };
                 let c = r.center();
-                let tf = Affine::translate((c.x, c.y)) * Affine::scale(s) * Affine::translate((-c.x, -c.y));
-                let rr = r.to_rounded_rect(25.0);
-                let sh = Rect::new(r.x0 + 10.0, r.y0 + 8.0, r.x1 - 10.0, r.y1 + 6.0);
-                cx.scene.draw_blurred_rounded_rect(tf, sh, darker(*color, 0.2).with_alpha(0.35), 25.0, 12.0);
-                let base = lighter(*color, 0.08 * h);
-                cx.scene.fill(Fill::NonZero, tf, &sheen(base, r.y0, r.y1, 0.22), None, &rr);
-                // Press glow that follows the pointer.
-                if down {
-                    let m = cx.mouse;
-                    let gl = Gradient::new_radial((m.x, m.y), 70.0).with_stops([white(0.35), white(0.0)]);
-                    cx.scene.fill(Fill::NonZero, tf, &gl, None, &rr);
+                let (dt, _) = cx.anim.spring_with(&format!("done:{id}"), (*busy == Busy::Done) as u8 as f64, 220.0, 0.6);
+                match busy {
+                    Busy::Loading => spinner(cx, c, 10.0, fg),
+                    Busy::Done => {
+                        let lw = cx.fonts.width("Done", 17.0, Weight::Semibold);
+                        let x0 = c.x - (lw + 26.0) / 2.0;
+                        check(cx, Point::new(x0 + 9.0, c.y), 16.0, dt, fg, tf);
+                        cx.fonts.draw_tf(cx.scene, "Done", 17.0, Weight::Semibold, tf, x0 + 26.0, y + 23.0 - 17.0 * 0.7, fg);
+                    }
+                    Busy::Idle => {
+                        let lw = cx.fonts.width(label, 17.0, Weight::Semibold);
+                        cx.fonts.draw_tf(cx.scene, label, 17.0, Weight::Semibold, tf, c.x - lw / 2.0, y + 23.0 - 17.0 * 0.7, fg);
+                    }
                 }
-                let rim = Gradient::new_linear((0.0, r.y0), (0.0, r.y1)).with_stops([white(0.55), white(0.0), white(0.12)]);
-                cx.scene.stroke(&Stroke::new(1.0), tf, &rim, None, &rr);
-                let lw = cx.fonts.width(label, 17.0, Weight::Semibold);
-                cx.fonts.draw_tf(cx.scene, label, 17.0, Weight::Semibold, tf, c.x - lw / 2.0, y + 25.0 - 17.0 * 0.7, white(1.0));
                 cx.hits.push((r, Hit::Button(id)));
+            }
+            Node::Segmented { id, options, selected } => {
+                let r = Rect::new(x, y, x + w, y + 36.0);
+                let g = Gradient::new_linear((0.0, r.y0), (0.0, r.y1)).with_stops([ink(0.10), ink(0.06)]);
+                cx.scene.fill(Fill::NonZero, Affine::IDENTITY, &g, None, &r.to_rounded_rect(18.0));
+                let n = options.len() as f64;
+                let seg = (w - 4.0) / n;
+                let (pos, vel) = cx.anim.spring_with(&format!("seg:{id}"), *selected as f64, 190.0, 0.58);
+                // Moving fast, the thumb stretches and turns into glass; at rest it is a white pill.
+                let fluid = ((vel * seg).abs() / 700.0).min(1.0);
+                let cxp = x + 2.0 + seg * (pos + 0.5);
+                let tw = seg * (1.0 + 0.35 * fluid);
+                let th = 32.0 * (1.0 + 0.25 * fluid);
+                let tr = Rect::new(cxp - tw / 2.0, y + 18.0 - th / 2.0, cxp + tw / 2.0, y + 18.0 + th / 2.0);
+                knob(cx, tr, (1.0 - fluid * 1.5).clamp(0.0, 1.0) as f32);
+                if fluid > 0.02 {
+                    cx.glass.push(GlassPanel { rect: tr, radius: th / 2.0, overlay: true, strength: fluid });
+                }
+                for (i, o) in options.iter().enumerate() {
+                    let sx = x + 2.0 + seg * i as f64;
+                    let wt = if i == *selected { Weight::Semibold } else { Weight::Regular };
+                    let tw = cx.fonts.width(o, 14.0, wt);
+                    cx.fonts.draw(cx.scene, o, 14.0, wt, sx + (seg - tw) / 2.0, y + 9.0, ink(if i == *selected { 0.95 } else { 0.6 }));
+                    cx.hits.push((Rect::new(sx, y, sx + seg, y + 36.0), Hit::Tap(id, i)));
+                }
+            }
+            Node::Checkbox { id, index, label, on } => {
+                let b = Rect::new(x, y + 2.0, x + 22.0, y + 24.0);
+                let (t, _) = cx.anim.spring_with(&format!("check:{id}:{index}"), *on as u8 as f64, 240.0, 0.6);
+                let lw = cx.fonts.width(label, 15.0, Weight::Regular);
+                let area = Rect::new(x - 4.0, y - 2.0, x + 36.0 + lw, y + 28.0);
+                let down = cx.pressed == Some(id) && area.contains(cx.mouse);
+                let tf = press_tf(cx, &format!("{id}{index}"), b, down);
+                let rr = b.to_rounded_rect(7.0);
+                let tc = t.clamp(0.0, 1.0);
+                cx.scene.stroke(&Stroke::new(1.5), tf, ink(0.28 * (1.0 - tc) as f32), None, &rr);
+                if t > 0.01 {
+                    let s = 0.6 + 0.4 * t.min(1.2);
+                    let c = b.center();
+                    let tf2 = tf * Affine::translate((c.x, c.y)) * Affine::scale(s) * Affine::translate((-c.x, -c.y));
+                    cx.scene.fill(Fill::NonZero, tf2, &sheen(BLUE.with_alpha(tc as f32), b.y0, b.y1, 0.25), None, &rr);
+                    check(cx, c, 13.0, ((t - 0.3) / 0.7).clamp(0.0, 1.0), white(1.0), tf);
+                }
+                cx.fonts.draw(cx.scene, label, 15.0, Weight::Regular, x + 32.0, y + 3.0, ink(0.88));
+                cx.hits.push((area, Hit::Tap(id, *index)));
+            }
+            Node::Stepper { id, label, value } => {
+                cx.fonts.draw(cx.scene, label, LABEL, Weight::Regular, x, y, ink(0.62));
+                let r = Rect::new(x, y + 22.0, x + 132.0, y + 56.0);
+                let g = Gradient::new_linear((0.0, r.y0), (0.0, r.y1)).with_stops([ink(0.10), ink(0.06)]);
+                cx.scene.fill(Fill::NonZero, Affine::IDENTITY, &g, None, &r.to_rounded_rect(17.0));
+                let (shown, _) = cx.anim.spring_with(&format!("step:{id}"), *value as f64, 260.0, 0.55);
+                let pop = 1.0 + ((shown - *value as f64).abs() * 0.6).min(0.25);
+                let txt = value.to_string();
+                let tw = cx.fonts.width(&txt, 17.0, Weight::Semibold);
+                let c = r.center();
+                let tf = Affine::translate((c.x, c.y)) * Affine::scale(pop) * Affine::translate((-c.x, -c.y));
+                cx.fonts.draw_tf(cx.scene, &txt, 17.0, Weight::Semibold, tf, c.x - tw / 2.0, r.y0 + 6.0, ink(0.92));
+                for i in 0..2usize {
+                    let bx = if i == 0 { r.x0 + 22.0 } else { r.x1 - 22.0 };
+                    let br = Rect::new(bx - 20.0, r.y0, bx + 20.0, r.y1);
+                    let down = cx.pressed == Some(id) && br.contains(cx.mouse);
+                    let tf = press_tf(cx, &format!("{id}{i}"), br, down);
+                    let mut p = BezPath::new();
+                    p.move_to((bx - 6.0, c.y));
+                    p.line_to((bx + 6.0, c.y));
+                    if i == 1 {
+                        p.move_to((bx, c.y - 6.0));
+                        p.line_to((bx, c.y + 6.0));
+                    }
+                    cx.scene.stroke(&round_stroke(2.2), tf, ink(0.8), None, &p);
+                    cx.hits.push((br, Hit::Tap(id, i)));
+                }
+            }
+            Node::Chips { id, options, selected } => {
+                let mut cxp = x;
+                for (i, o) in options.iter().enumerate() {
+                    let tw = cx.fonts.width(o, 14.0, Weight::Semibold);
+                    let r = Rect::new(cxp, y, cxp + tw + 28.0, y + 34.0);
+                    let (t, _) = cx.anim.spring_with(&format!("chip:{id}:{i}"), selected[i] as u8 as f64, 240.0, 0.6);
+                    let t = t.clamp(0.0, 1.0);
+                    let down = cx.pressed == Some(id) && r.contains(cx.mouse);
+                    let tf = press_tf(cx, &format!("{id}{i}"), r, down);
+                    let rr = r.to_rounded_rect(17.0);
+                    cx.scene.fill(Fill::NonZero, tf, mix(ink(0.07), BLUE.with_alpha(0.18), t), None, &rr);
+                    let fg = mix(ink(0.75), darker(BLUE, 0.05), t);
+                    cx.fonts.draw_tf(cx.scene, o, 14.0, Weight::Semibold, tf, cxp + 14.0, y + 8.0, fg);
+                    cx.hits.push((r, Hit::Tap(id, i)));
+                    cxp = r.x1 + 8.0;
+                }
+            }
+            Node::Spinner => spinner(cx, Point::new(x + 20.0, y + 20.0), 14.0, ink(0.7)),
+            Node::Ring { progress } => {
+                let c = Point::new(x + 20.0, y + 20.0);
+                cx.scene.stroke(&Stroke::new(4.0), Affine::IDENTITY, ink(0.10), None, &Circle::new(c, 16.0));
+                let (start, sweep) = match progress {
+                    Some(p) => (-PI / 2.0, TAU * p.clamp(0.0, 1.0)),
+                    None => (cx.time * 5.0, (0.9 + 0.7 * (cx.time * 2.2).sin()) * PI),
+                };
+                if sweep > 0.001 {
+                    let arc = Arc::new(c, (16.0, 16.0), start, sweep, 0.0);
+                    cx.scene.stroke(&round_stroke(4.0), Affine::IDENTITY, BLUE, None, &arc);
+                }
+                cx.anim.busy = true;
+            }
+            Node::Bar { progress } => {
+                let ty = y + 20.0;
+                let track = RoundedRect::new(x, ty - 3.0, x + w, ty + 3.0, 3.0);
+                cx.scene.fill(Fill::NonZero, Affine::IDENTITY, ink(0.10), None, &track);
+                let (a, b) = match progress {
+                    Some(p) => (0.0, p.clamp(0.0, 1.0)),
+                    None => {
+                        let t = (cx.time * 0.6).fract();
+                        (ease((t - 0.25) / 0.75), ease(t / 0.7))
+                    }
+                };
+                if b > a {
+                    let g = Gradient::new_linear((x, 0.0), (x + w, 0.0)).with_stops([rgb(100, 210, 255), BLUE]);
+                    cx.scene.push_layer(Fill::NonZero, Mix::Normal, 1.0, Affine::IDENTITY, &track);
+                    cx.scene.fill(Fill::NonZero, Affine::IDENTITY, &g, None, &RoundedRect::new(x + w * a, ty - 3.0, x + w * b, ty + 3.0, 3.0));
+                    cx.scene.pop_layer();
+                }
+                cx.anim.busy = true;
+            }
+            Node::Dots => {
+                for i in 0..3 {
+                    let up = (cx.time * 5.0 - i as f64 * 0.7).sin().max(0.0);
+                    let c = Point::new(x + 10.0 + i as f64 * 16.0, y + 24.0 - up * 8.0);
+                    cx.scene.fill(Fill::NonZero, Affine::IDENTITY, ink((0.35 + 0.5 * up) as f32), None, &Circle::new(c, 5.0));
+                }
+                cx.anim.busy = true;
             }
             Node::Icon { id, kind } => {
                 let r = Rect::new(x, y, x + ICON, y + ICON);
@@ -391,7 +644,7 @@ impl Node {
                 cx.scene.stroke(&Stroke::new(0.5), tf, ink(0.10), None, &rr);
                 cx.hits.push((r, Hit::Button(id)));
             }
-            Node::Glass { id, pad, radius, child } => {
+            Node::Glass { id, pad, radius, child, .. } => {
                 let h = self.height(w);
                 let r = Rect::new(x, y, x + w, y + h);
                 cx.glass.push(GlassPanel { rect: r, radius: *radius, overlay: false, strength: 1.0 });
