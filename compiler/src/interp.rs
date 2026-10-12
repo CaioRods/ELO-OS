@@ -307,7 +307,7 @@ impl Interp {
 
     fn exec(&mut self, s: &Stmt) -> R<Flow> {
         match s {
-            Stmt::Let { name, mutable, value } => {
+            Stmt::Let { name, mutable, value, .. } => {
                 let val = self.eval(value)?.copied();
                 self.declare(name, val, *mutable);
                 self.check_watchers()?;
@@ -390,7 +390,7 @@ impl Interp {
             }
             Stmt::Struct(def) => self.declare(&def.name, Value::StructType(def.clone()), false),
             Stmt::Enum(def) => self.declare(&def.name, Value::EnumType(def.clone()), false),
-            Stmt::Return(e) => {
+            Stmt::Return(e, _) => {
                 let v = match e {
                     Some(e) => self.eval(e)?,
                     None => Value::Nil,
@@ -418,7 +418,7 @@ impl Interp {
                     self.schedule(self.clock + ms, body.clone(), scope, Some((ms, times)));
                 }
             }
-            Stmt::When { cond, body } => {
+            Stmt::When { cond, body, .. } => {
                 self.watchers.push(Watcher { cond: cond.clone(), body: body.clone(), last: false });
                 self.check_watchers()?;
             }

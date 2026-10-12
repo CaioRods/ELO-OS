@@ -1,4 +1,4 @@
-# Elo — Language Reference (v0.2)
+# Elo — Language Reference (v0.3)
 
 Elo is the language of Elo OS: readable like Swift, small enough for an AI to write without
 mistakes, with home automation and time built in. Blocks are defined by indentation (4 spaces).
@@ -13,7 +13,7 @@ Status: ✅ implemented in `compiler/` (interpreter) · 🔜 planned
 let name = "Caio"          // constant
 var count = 0              // variable
 count += 1                 // += -= *= /=
-let ratio: Num = 0.5       // type annotations are accepted (checked from v0.3)
+let ratio: Num = 0.5       // annotations are checked; without one the type is inferred
 ```
 
 | Type | Examples |
@@ -132,7 +132,22 @@ when temperature > 28          // runs each time the condition becomes true
 - Text: `count isEmpty` · `uppercased lowercased trimmed split contains hasPrefix hasSuffix replacing reversed`
 - Map: `count isEmpty keys values` · `contains removeValue`, `map[key] = v`
 
-## 9. Errors for humans and AIs ✅
+## 9. Static checking ✅ (v0.3)
+
+`elo check file.elo` reads the whole program before it runs and lists **every** problem it can
+prove; `elo run` refuses to start a program with errors (`--no-check` skips it).
+
+- Undefined names (with "did you mean"), wrong argument count or labels
+- Type mismatches: annotations, arguments, returns, math, comparisons, conditions
+- Unknown fields/members/enum cases, `let` values or fields being changed
+- Functions with a return type that do not return on every path
+- `match` on an enum that misses cases; `match` on other values without `else`
+- Possibly-nil values used directly (`Num?` + `Num`) with a hint to use `??`
+
+Typing is gradual: unannotated values are inferred, unknown ones are `Any`. Swift spellings
+are accepted: `Int`/`Double` → `Num`, `String` → `Text`, `Void` → `Nil`.
+
+## 10. Errors for humans and AIs ✅
 
 ```
 error: rooms.elo:12: 'x' is a 'let' field of Device
@@ -148,7 +163,7 @@ fix its own code. Unknown names suggest the closest match (`prnt` → did you me
 
 | Version | What | Why |
 |---|---|---|
-| **v0.3** | Static type checker (annotations enforced, inference) | Catch errors before running; needed for speed |
+| ~~v0.3~~ ✅ | Static type checker (annotations enforced, inference) | Catch errors before running; needed for speed |
 | **v0.4** | Bytecode VM (register-based, compact values) | 10–30× faster than the tree-walking interpreter |
 | **v0.5** | `view` / `state` / `on change` — ELO UI declarative syntax | SwiftUI-style apps, compiled to the ELO UI renderer |
 | **v0.6** | Modules and packages (`use casa`, `use ui`) | Real projects and the Elo OS standard library |

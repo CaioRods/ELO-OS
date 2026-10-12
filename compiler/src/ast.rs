@@ -1,4 +1,45 @@
+use std::fmt;
 use std::rc::Rc;
+
+/// A type written in the source: `Num`, `Text?`, `[Num]`, `[Text: Num]`, `Device`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Ty {
+    Num,
+    Text,
+    Bool,
+    Nil,
+    Range,
+    /// Unknown / not annotated: accepted everywhere (gradual typing).
+    Any,
+    List(Box<Ty>),
+    Map(Box<Ty>, Box<Ty>),
+    Optional(Box<Ty>),
+    /// Parameter types (None = any count) and return type.
+    Fn(Option<Vec<Ty>>, Box<Ty>),
+    /// A struct or enum declared in the program.
+    Named(String),
+    /// An enum case written without its type: `.cool`.
+    Case(String),
+}
+
+impl fmt::Display for Ty {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Ty::Num => write!(f, "Num"),
+            Ty::Text => write!(f, "Text"),
+            Ty::Bool => write!(f, "Bool"),
+            Ty::Nil => write!(f, "Nil"),
+            Ty::Range => write!(f, "Range"),
+            Ty::Any => write!(f, "Any"),
+            Ty::List(t) => write!(f, "[{t}]"),
+            Ty::Map(k, v) => write!(f, "[{k}: {v}]"),
+            Ty::Optional(t) => write!(f, "{t}?"),
+            Ty::Fn(..) => write!(f, "Fn"),
+            Ty::Named(n) => write!(f, "{n}"),
+            Ty::Case(c) => write!(f, ".{c}"),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum BinOp {
@@ -28,6 +69,8 @@ pub struct Arg {
     pub value: Expr,
 }
 
+/// Expressions. The trailing `usize` in each variant is the source line (for diagnostics).
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub enum Expr {
     Num(f64),
@@ -55,7 +98,10 @@ pub enum Expr {
 pub struct FnDef {
     pub name: String,
     pub params: Vec<String>,
+    pub param_types: Vec<Option<Ty>>,
+    pub ret: Option<Ty>,
     pub body: Vec<Stmt>,
+    pub line: usize,
 }
 
 #[derive(Debug)]
@@ -69,6 +115,7 @@ pub struct StructDef {
 pub struct Field {
     pub name: String,
     pub mutable: bool,
+    pub ty: Option<Ty>,
     pub default: Option<Expr>,
 }
 
@@ -90,7 +137,7 @@ pub type Block = Rc<Vec<Stmt>>;
 
 #[derive(Debug, Clone)]
 pub enum Stmt {
-    Let { name: String, mutable: bool, value: Expr },
+    Let { name: String, mutable: bool, ty: Option<Ty>, value: Expr, line: usize },
     /// `x = v`, or `x += v` when `op` is set.
     Assign { target: Target, op: Option<BinOp>, value: Expr, line: usize },
     Expr(Expr),
@@ -102,7 +149,7 @@ pub enum Stmt {
     Fn(Rc<FnDef>),
     Struct(Rc<StructDef>),
     Enum(Rc<EnumDef>),
-    Return(Option<Expr>),
+    Return(Option<Expr>, usize),
     Break,
     Continue,
     /// `after 3 min` — runs the block once, later.
@@ -110,5 +157,5 @@ pub enum Stmt {
     /// `every 2 sec [times 5]` — runs the block repeatedly.
     Every { amount: Expr, unit_ms: f64, times: Option<Expr>, body: Block, line: usize },
     /// `when cond` — runs the block each time cond becomes true.
-    When { cond: Rc<Expr>, body: Block },
+    When { cond: Rc<Expr>, body: Block, line: usize },
 }

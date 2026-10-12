@@ -122,23 +122,47 @@ impl Parser {
         Ok(v)
     }
 
-    /// Skips a type annotation: `Num`, `Text?`, `[Num]`, `[Text: Num]`.
-    fn skip_type(&mut self) -> R<()> {
-        if self.is_sym("[") {
+    /// A type annotation: `Num`, `Text?`, `[Num]`, `[Text: Num]`, `Device`.
+    /// Swift spellings (`Int`, `Double`, `String`, `Void`) are accepted as aliases.
+    fn parse_type(&mut self) -> R<Ty> {
+        let mut t = if self.is_sym("[") {
             self.next();
-            self.skip_type()?;
+            let a = self.parse_type()?;
             if self.is_sym(":") {
                 self.next();
-                self.skip_type()?;
+                let b = self.parse_type()?;
+                self.expect_sym("]")?;
+                Ty::Map(Box::new(a), Box::new(b))
+            } else {
+                self.expect_sym("]")?;
+                Ty::List(Box::new(a))
             }
-            self.expect_sym("]")?;
         } else {
-            self.expect_ident("a type")?;
-        }
+            let n = self.expect_ident("a type")?;
+            match n.as_str() {
+                "Num" | "Int" | "Double" | "Float" => Ty::Num,
+                "Text" | "String" => Ty::Text,
+                "Bool" => Ty::Bool,
+                "Nil" | "Void" => Ty::Nil,
+                "Range" => Ty::Range,
+                "Any" => Ty::Any,
+                "Fn" => Ty::Fn(None, Box::new(Ty::Any)),
+                _ => Ty::Named(n),
+            }
+        };
         while self.is_sym("?") {
             self.next();
+            t = Ty::Optional(Box::new(t));
         }
-        Ok(())
+        Ok(t)
+    }
+
+    fn opt_type(&mut self) -> R<Option<Ty>> {
+        if self.is_sym(":") {
+            self.next();
+            return Ok(Some(self.parse_type()?));
+        }
+        Ok(None)
     }
 
     fn unit(&mut self) -> R<f64> {
@@ -158,16 +182,13 @@ impl Parser {
 
     /// `fn name(a: T, b: T) -> T` + block. Consumes the `fn` keyword.
     fn fn_def(&mut self) -> R<Rc<FnDef>> {
-        self.next();
+        let line = self.next().line;
         let name = self.expect_ident("a function name")?;
         self.expect_sym("(")?;
-        let mut params = Vec::new();
+        let (mut params, mut param_types) = (Vec::new(), Vec::new());
         while !self.is_sym(")") {
             params.push(self.expect_ident("a parameter name")?);
-            if self.is_sym(":") {
-                self.next();
-                self.skip_type()?;
-            }
+            param_types.push(self.opt_type()?);
             if self.is_sym(",") {
                 self.next();
             } else {
@@ -175,12 +196,14 @@ impl Parser {
             }
         }
         self.expect_sym(")")?;
-        if self.is_sym("->") {
+        let ret = if self.is_sym("->") {
             self.next();
-            self.skip_type()?;
-        }
+            Some(self.parse_type()?)
+        } else {
+            None
+        };
         let body = self.block()?;
-        Ok(Rc::new(FnDef { name, params, body }))
+        Ok(Rc::new(FnDef { name, params, param_types, ret, body, line }))
     }
 
     fn stmt(&mut self) -> R<Stmt> {
@@ -190,14 +213,11 @@ impl Parser {
                 "let" | "var" => {
                     self.next();
                     let name = self.expect_ident("a name")?;
-                    if self.is_sym(":") {
-                        self.next();
-                        self.skip_type()?;
-                    }
+                    let ty = self.opt_type()?;
                     self.expect_sym("=")?;
                     let value = self.expr()?;
                     self.expect_newline()?;
-                    return Ok(Stmt::Let { name, mutable: k == "var", value });
+                    return Ok(Stmt::Let { name, mutable: k == "var", ty, value, line });
                 }
                 "fn" => return Ok(Stmt::Fn(self.fn_def()?)),
                 "struct" => {
@@ -210,10 +230,7 @@ impl Parser {
                             let mutable = self.is_kw("var");
                             self.next();
                             let fname = self.expect_ident("a field name")?;
-                            if self.is_sym(":") {
-                                self.next();
-                                self.skip_type()?;
-                            }
+                            let ty = self.opt_type()?;
                             let default = if self.is_sym("=") {
                                 self.next();
                                 Some(self.expr()?)
@@ -221,7 +238,7 @@ impl Parser {
                                 None
                             };
                             self.expect_newline()?;
-                            fields.push(Field { name: fname, mutable, default });
+                            fields.push(Field { name: fname, mutable, ty, default });
                         } else if self.is_kw("fn") {
                             methods.push(self.fn_def()?);
                         } else {
@@ -301,7 +318,7 @@ impl Parser {
                         Some(self.expr()?)
                     };
                     self.expect_newline()?;
-                    return Ok(Stmt::Return(v));
+                    return Ok(Stmt::Return(v, line));
                 }
                 "break" | "continue" => {
                     self.next();
@@ -332,7 +349,7 @@ impl Parser {
                     self.next();
                     let cond = Rc::new(self.expr()?);
                     let body = Rc::new(self.block()?);
-                    return Ok(Stmt::When { cond, body });
+                    return Ok(Stmt::When { cond, body, line });
                 }
                 _ => {}
             }
@@ -546,6 +563,7 @@ impl Parser {
 
     /// `{ a, b in expr }` or `{ expr using $0, $1 }`.
     fn closure(&mut self) -> R<Expr> {
+        let line = self.line();
         self.expect_sym("{")?;
         let mut params = Vec::new();
         let mut j = 0;
@@ -569,7 +587,15 @@ impl Parser {
         }
         let body = self.expr()?;
         self.expect_sym("}")?;
-        Ok(Expr::Closure(Rc::new(FnDef { name: "closure".into(), params, body: vec![Stmt::Return(Some(body))] })))
+        let param_types = vec![None; params.len()];
+        Ok(Expr::Closure(Rc::new(FnDef {
+            name: "closure".into(),
+            params,
+            param_types,
+            ret: None,
+            body: vec![Stmt::Return(Some(body), line)],
+            line,
+        })))
     }
 
     fn primary(&mut self) -> R<Expr> {

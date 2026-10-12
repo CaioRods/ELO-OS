@@ -3,7 +3,7 @@
 Linguagem **Elo** e base do **Elo OS** (sistema focado em conexão, rodando sobre Linux).
 Plano completo em [PLANO.md](PLANO.md).
 
-## Linguagem Elo — v0.2
+## Linguagem Elo — v0.3
 
 Referência completa: [spec/ELO.md](spec/ELO.md) · tour: `examples/tour.elo`
 
@@ -16,6 +16,7 @@ Referência completa: [spec/ELO.md](spec/ELO.md) · tour: `examples/tour.elo`
 - Erros com dica e saída `--json` para IA
 - Structs com métodos e semântica de valor, enums + `match`, listas, mapas, faixas, `for in`
 - Closures (`{ x in x * 2 }`, `$0`, closure no fim da chamada), opcionais (`?.`, `??`)
+- Checagem de tipos antes de rodar (`elo check`): lista todos os erros de uma vez
 
 ```
 cd compiler
